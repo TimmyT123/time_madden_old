@@ -1,4 +1,5 @@
-# VERSION: time_madden_old_v22.7.py
+# VERSION: time_madden_old_v22.8.py
+# v22.8: Mark regular-season division games; hide ownership in all schedules; preserve advance parsing.
 # v22.7: Refresh flyer team IDs per request, pass live week, and reject incomplete poster data.
 # v22.6: Load .env before importing scheduler/pregame modules.
 # v22.5: Broadcast-only 20-minute pregame previews in #game-streams.
@@ -1531,6 +1532,17 @@ def parse_week_token(text: str) -> int | None:
 def _canon_team_for_lookup(s: str) -> str:
     return canonical_team(s.upper())
 
+DIVISION_GAME_LABEL = " — **⚔️ Division Game**"
+DIVISION_GAME_SUFFIX_RE = re.compile(
+    r"\s+[—–-]\s*(?:\*\*)?(?:⚔️?\s*)?Division Game(?:\*\*)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def strip_division_game_label(line: str) -> str:
+    return DIVISION_GAME_SUFFIX_RE.sub("", line).strip()
+
+
 def _parse_advance_block(text: str):
     """
     Parses an advance post like:
@@ -1545,6 +1557,7 @@ def _parse_advance_block(text: str):
 
     lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
     for ln in lines:
+        ln = strip_division_game_label(ln)
         wk_token = parse_week_token(ln)
         if wk_token is not None:
             week = wk_token
@@ -1945,14 +1958,14 @@ def parse_advance_message(text: str):
     # find "WEEK N"
     week = 0
     for ln in lines[:3]:
-        wk = parse_week_token(ln)
+        wk = parse_week_token(strip_division_game_label(ln))
         if wk is not None:
             week = wk
             break
 
     matchups = []
     for ln in lines:
-        m = ADVANCE_LINE_RE.match(ln)
+        m = ADVANCE_LINE_RE.match(strip_division_game_label(ln))
         if not m:
             continue
         a = canonical_team(m.group(1).upper())
@@ -7156,84 +7169,14 @@ async def on_message(msg):
 
             # IF TEST IS TRUE THEN WE PRINT SCHEDULE WITHOUT POSTING IT
             if TEST:
-                logger.info("--------TEST PRINT--------------\n%s\n------------TEST PRINT---------", week_schedule)
+                logger.info("--------TEST PRINT--------------\n%s\n------------TEST PRINT---------", format_schedule_for_discord(week_schedule, parsed_week, all_schedule=(msg_text == "all")))
                 return  # Prevent it from posting to Discord
             else:
                 # schedule forum ID (for 'all')  vs  advance forum ID (for a single week/pre)
                 channel_id = 1290487933131952138 if 'all' in msg_text else 1149401984466681856
                 channel = bot.get_channel(channel_id)
 
-                def format_schedule_for_discord(raw_text: str, week_token: int | None) -> str:
-                    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
-
-                    # Detect playoffs
-                    is_playoffs = week_token in (19, 20, 21, 23)
-
-                    if not is_playoffs:
-                        # ---- ORIGINAL BEHAVIOR FOR REGULAR SEASON ----
-                        formatted_lines = []
-                        for line in lines:
-                            if line.upper().startswith("PRE") or line.upper().startswith("WEEK"):
-                                formatted_lines.append(f"\n🏈  **{line.upper()}**\n────────────────────")
-                            else:
-                                formatted_lines.append(f" {line}")
-                        return "\n".join(formatted_lines)
-
-                    # ---- PLAYOFF BEHAVIOR: SPLIT BY AFC / NFC ----
-                    header = None
-                    games = []
-
-                    for line in lines:
-                        if line.upper().startswith(
-                                ("PRE", "WEEK", "WURD", "WILD", "DIVISIONAL", "CONFERENCE", "SUPER")):
-                            header = line.upper()
-                        else:
-                            games.append(line)
-
-                    afc_games = []
-                    nfc_games = []
-
-                    for g in games:
-                        # Expect: "Broncos(U) vs Raiders(U)" or similar
-                        m = re.match(r"^\s*([A-Za-z0-9 .’'-]+)\s*\([^)]*\)\s*vs\s*([A-Za-z0-9 .’'-]+)", g,
-                                     re.IGNORECASE)
-                        if not m:
-                            continue
-
-                        t1 = canonical_team(m.group(1).upper())
-                        t2 = canonical_team(m.group(2).upper())
-
-                        # Look up conference from nfl_teams mapping
-                        div1 = nfl_teams.get(t1)
-                        div2 = nfl_teams.get(t2)
-
-                        # Default to AFC if unknown (safe fallback)
-                        if div1 and div2 and div1.startswith("NFC") and div2.startswith("NFC"):
-                            nfc_games.append(g)
-                        elif div1 and div2 and div1.startswith("AFC") and div2.startswith("AFC"):
-                            afc_games.append(g)
-                        else:
-                            # Fallback (should never happen in playoffs)
-                            afc_games.append(g)
-
-                    out = []
-
-                    if header:
-                        out.append(f"\n🏈  **{header}**\n────────────────────")
-
-                    if afc_games:
-                        out.append("\n**AFC**")
-                        for g in afc_games:
-                            out.append(f" {g}")
-
-                    if nfc_games:
-                        out.append("\n**NFC**")
-                        for g in nfc_games:
-                            out.append(f" {g}")
-
-                    return "\n".join(out)
-
-                week_schedule = format_schedule_for_discord(week_schedule, parsed_week)
+                week_schedule = format_schedule_for_discord(week_schedule, parsed_week, all_schedule=(msg_text == "all"))
 
                 # ✅ PRE 4 / CUT WEEK: no games, no new matchup channels
                 if parsed_week == -4:
@@ -7415,6 +7358,88 @@ async def on_message(msg):
     #     await msg.channel.send(f'[testing]The time is {player_msg_time.group()}\n')
 
 
+
+
+def format_schedule_for_discord(raw_text: str, week_token: int | None, *, all_schedule: bool = False) -> str:
+    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+
+    # Detect playoffs
+    is_playoffs = week_token in (19, 20, 21, 23)
+
+    if not is_playoffs:
+        formatted_lines = []
+        active_week = week_token
+        for line in lines:
+            if line.upper().startswith(("PRE", "WEEK")):
+                active_week = parse_week_token(line)
+                formatted_lines.append(f"\n🏈  **{line.upper()}**\n────────────────────")
+                continue
+
+            line = strip_division_game_label(line)
+            matchup = ADVANCE_LINE_RE.fullmatch(line)
+            if all_schedule and matchup:
+                line = re.sub(r"\s*\([UC]\)", "", line, flags=re.IGNORECASE)
+            if matchup and active_week is not None and 1 <= active_week <= 18:
+                t1 = canonical_team(matchup.group(1))
+                t2 = canonical_team(matchup.group(2))
+                if same_division_check(t1, t2):
+                    line += DIVISION_GAME_LABEL
+            formatted_lines.append(f" {line}")
+        return "\n".join(formatted_lines)
+
+    # ---- PLAYOFF BEHAVIOR: SPLIT BY AFC / NFC ----
+    header = None
+    games = []
+
+    for line in lines:
+        if line.upper().startswith(
+                ("PRE", "WEEK", "WURD", "WILD", "DIVISIONAL", "CONFERENCE", "SUPER")):
+            header = line.upper()
+        else:
+            games.append(line)
+
+    afc_games = []
+    nfc_games = []
+
+    for g in games:
+        # Expect: "Broncos(U) vs Raiders(U)" or similar
+        m = re.match(r"^\s*([A-Za-z0-9 .’'-]+)\s*\([^)]*\)\s*vs\s*([A-Za-z0-9 .’'-]+)", g,
+                     re.IGNORECASE)
+        if not m:
+            continue
+
+        t1 = canonical_team(m.group(1).upper())
+        t2 = canonical_team(m.group(2).upper())
+
+        # Look up conference from nfl_teams mapping
+        div1 = nfl_teams.get(t1)
+        div2 = nfl_teams.get(t2)
+
+        # Default to AFC if unknown (safe fallback)
+        if div1 and div2 and div1.startswith("NFC") and div2.startswith("NFC"):
+            nfc_games.append(g)
+        elif div1 and div2 and div1.startswith("AFC") and div2.startswith("AFC"):
+            afc_games.append(g)
+        else:
+            # Fallback (should never happen in playoffs)
+            afc_games.append(g)
+
+    out = []
+
+    if header:
+        out.append(f"\n🏈  **{header}**\n────────────────────")
+
+    if afc_games:
+        out.append("\n**AFC**")
+        for g in afc_games:
+            out.append(f" {g}")
+
+    if nfc_games:
+        out.append("\n**NFC**")
+        for g in nfc_games:
+            out.append(f" {g}")
+
+    return "\n".join(out)
 
 
 if __name__ == "__main__":

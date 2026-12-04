@@ -1,4 +1,5 @@
-# VERSION: time_madden_old_v22.8.py
+# VERSION: time_madden_old_v22.9.py
+# v22.9: Guided playoff seed_advance with pending matchups and explicit DM advance.
 # v22.8: Mark regular-season division games; hide ownership in all schedules; preserve advance parsing.
 # v22.7: Refresh flyer team IDs per request, pass live week, and reject incomplete poster data.
 # v22.6: Load .env before importing scheduler/pregame modules.
@@ -1252,6 +1253,8 @@ Shows PT, AZ, MT, CT, and ET publicly in the channel where the command is used.
 
 **!nocomm [team/user]** — Show current-season users who never communicated in a User-vs-User game channel.
 
+**!seed_advance** — Select playoff round and matchups using dropdowns. Confirm, then follow the DM advance instructions.
+
 **!logs** — Search the bot message logs.
 
 • `!logs date=YYYY-MM-DD [here]`
@@ -1270,7 +1273,8 @@ Shows PT, AZ, MT, CT, and ET publicly in the channel where the command is used.
 
     # Public help is shown where requested. Authorized DM users receive the
     # same public help plus the private admin section above.
-    await ctx.send(help_text, allowed_mentions=AllowedMentions.none())
+    for chunk in split_message(help_text):
+        await ctx.send(chunk, allowed_mentions=AllowedMentions.none())
 
 
 # Link finder + nickname/team parsing (helpers)
@@ -4929,24 +4933,185 @@ async def seed_week(ctx, week: int):
     )
     await ctx.reply(f"Seeded week_state.json → WEEK {week} (no matchups).")
 
-@bot.command(name="seed_advance")
-@admin_or_authorized()
-async def seed_advance(ctx, *, block: str):
-    wk, pairs, mapping = _parse_advance_block(block or "")
-    if not wk or not pairs:
-        return await ctx.reply("Couldn’t parse a week + matchups from your block.")
-    global _current_week, _current_pairs, _current_matchups
-    _current_week = wk
-    _current_pairs = pairs
-    _current_matchups = mapping
+# Guided playoff setup is staged separately from the live week until advance.
+PLAYOFF_COUNTS = {19: 6, 20: 4, 21: 2, 23: 1}
+PLAYOFF_PENDING_FILE = "data/playoff_pending.json"
+_playoff_advance_lock = asyncio.Lock()
 
-    _save_week_state(
-        wk,
-        [[L, R] for (L, R) in pairs],
-        pre_sent=False,
-        advance_time=datetime.now(pytz.utc).isoformat()
-    )
-    # write flyer cache
+
+def _playoff_conference(team):
+    return str(nfl_teams.get(team.title(), "")).upper()[:3]
+
+
+def _validate_playoff_pairs(week, pairs):
+    if len(pairs) != PLAYOFF_COUNTS[week]:
+        raise ValueError(f"Expected {PLAYOFF_COUNTS[week]} matchups.")
+    used = set()
+    counts = {"AFC": 0, "NFC": 0}
+    for a, b in pairs:
+        ca, cb = _playoff_conference(a), _playoff_conference(b)
+        if ca not in counts or cb not in counts:
+            raise ValueError(f"Unknown team: {a} or {b}.")
+        if a == b or a in used or b in used:
+            raise ValueError("A team cannot appear twice.")
+        if (week == 23 and ca == cb) or (week != 23 and ca != cb):
+            raise ValueError("Incorrect conference matchup.")
+        used.update((a, b))
+        counts[ca] += 1
+    if week != 23 and any(n != PLAYOFF_COUNTS[week] // 2 for n in counts.values()):
+        raise ValueError("Enter an equal number of AFC and NFC games.")
+
+
+def _load_playoff_pending():
+    try:
+        with open(PLAYOFF_PENDING_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+
+
+def _stage_playoffs(week, pairs):
+    _validate_playoff_pairs(week, pairs)
+    tmp = PLAYOFF_PENDING_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"week": week, "pairs": pairs, "base_week": _current_week}, f, indent=2)
+    os.replace(tmp, PLAYOFF_PENDING_FILE)
+
+
+def _playoff_admin(uid):
+    guild = bot.get_guild(GUILD_ID)
+    member = guild.get_member(uid) if guild else None
+    return uid in AUTHORIZED_USERS or bool(member and any(r.name == ADMIN_ROLE_NAME for r in member.roles))
+
+
+def _playoff_instructions(week):
+    return (f"✅ {_advance_week_label(week)} matchups saved. No live channels changed.\n"
+            f"After advancing in Madden, DM the bot: **`week {week}`**")
+
+
+class PlayoffSeedView(nextcord.ui.View):
+    def __init__(self, uid):
+        super().__init__(timeout=900)
+        self.uid = uid
+        self.week = None
+        self.pairs = []
+        self.selected = [None, None]
+        self.message = None
+        self.base_week = _current_week
+        self.pending_at_start = _load_playoff_pending()
+        self.render()
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id == self.uid and _playoff_admin(self.uid):
+            return True
+        await interaction.response.send_message("This setup belongs to another admin.", ephemeral=True)
+        return False
+
+    def content(self):
+        if self.week is None:
+            return "🏈 **WURD Playoff Setup** — Select the round."
+        lines = [f"🏈 **{_advance_week_label(self.week)} — Week {self.week}**"]
+        lines.extend(f"{i+1}. {a.title()} vs {b.title()}" for i, (a,b) in enumerate(self.pairs))
+        if len(self.pairs) < PLAYOFF_COUNTS[self.week]:
+            conf = "AFC" if len(self.pairs) < PLAYOFF_COUNTS[self.week] / 2 else "NFC"
+            lines.append(f"\nGame {len(self.pairs)+1}/{PLAYOFF_COUNTS[self.week]} — " + ("AFC vs NFC" if self.week == 23 else conf))
+        else:
+            lines.append("\nReview all matchups, then confirm. Use Back to correct a game.")
+        return "\n".join(lines)
+
+    def render(self):
+        self.clear_items()
+        if self.week is None:
+            menu = nextcord.ui.Select(placeholder="Choose playoff round", options=[nextcord.SelectOption(label=f"Week {w} — {_advance_week_label(w)}", value=str(w)) for w in PLAYOFF_COUNTS])
+            async def choose(interaction):
+                self.week = int(menu.values[0]); self.render()
+                await interaction.response.edit_message(content=self.content(), view=self)
+            menu.callback = choose
+            self.add_item(menu)
+        elif len(self.pairs) < PLAYOFF_COUNTS[self.week]:
+            used = {t for pair in self.pairs for t in pair}
+            conf = "AFC" if len(self.pairs) < PLAYOFF_COUNTS[self.week] / 2 else "NFC"
+            for side in range(2):
+                conference = ("AFC" if side == 0 else "NFC") if self.week == 23 else conf
+                options = [nextcord.SelectOption(label=t.title(), value=t.upper(), default=t.upper()==self.selected[side]) for t in sorted(nfl_teams) if _playoff_conference(t) == conference and t.upper() not in used and t.upper() != self.selected[1-side]]
+                menu = nextcord.ui.Select(placeholder="Away team" if side == 0 else "Home team", options=options, row=side)
+                async def choose(interaction, side=side, menu=menu):
+                    self.selected[side] = menu.values[0]; self.render()
+                    await interaction.response.edit_message(content=self.content(), view=self)
+                menu.callback = choose
+                self.add_item(menu)
+            self.button("Add matchup", self.add_game, disabled=not all(self.selected), row=2)
+        else:
+            self.button("Confirm matchups", self.confirm, row=2)
+        if self.week is not None:
+            self.button("Back", self.back, row=2)
+        self.button("Cancel", self.cancel, row=2)
+
+    def button(self, label, callback, disabled=False, row=2):
+        btn = nextcord.ui.Button(label=label, disabled=disabled, row=row, style=nextcord.ButtonStyle.green if label.startswith(("Add", "Confirm")) else nextcord.ButtonStyle.secondary)
+        btn.callback = callback
+        self.add_item(btn)
+
+    async def add_game(self, interaction):
+        if all(self.selected) and self.selected[0] != self.selected[1]:
+            self.pairs.append(tuple(self.selected)); self.selected = [None, None]
+        self.render()
+        await interaction.response.edit_message(content=self.content(), view=self)
+
+    async def back(self, interaction):
+        if self.pairs:
+            self.pairs.pop()
+        else:
+            self.week = None
+        self.selected = [None, None]; self.render()
+        await interaction.response.edit_message(content=self.content(), view=self)
+
+    async def confirm(self, interaction):
+        try:
+            if _playoff_advance_lock.locked() or _current_week != self.base_week or _load_playoff_pending() != self.pending_at_start:
+                raise ValueError("League or pending setup changed. Start !seed_advance again.")
+            _stage_playoffs(self.week, self.pairs)
+        except (ValueError, OSError) as e:
+            await interaction.response.send_message(f"❌ {e}", ephemeral=True)
+            return
+        self.stop()
+        await interaction.response.edit_message(content=self.content()+"\n\n"+_playoff_instructions(self.week), view=None)
+
+    async def cancel(self, interaction):
+        self.stop()
+        await interaction.response.edit_message(content="Setup cancelled. No changes saved.", view=None)
+
+    async def on_timeout(self):
+        if self.message:
+            try:
+                await self.message.edit(content="Playoff setup expired. Type !seed_advance to restart.", view=None)
+            except nextcord.HTTPException:
+                pass
+
+
+@bot.command(name="seed_advance")
+async def seed_advance(ctx, *, block: str = ""):
+    if not _playoff_admin(ctx.author.id):
+        return await ctx.reply("Admin access required.")
+    if not block.strip():
+        view = PlayoffSeedView(ctx.author.id)
+        view.message = await ctx.send(view.content(), view=view)
+        return
+    wk, pairs, mapping = _parse_advance_block(block)
+    if not wk or not pairs:
+        return await ctx.reply("Couldn’t parse a week + matchups. Type !seed_advance for guided setup.")
+    if wk in PLAYOFF_COUNTS:
+        try:
+            if _playoff_advance_lock.locked():
+                raise ValueError("A playoff advance is in progress.")
+            _stage_playoffs(wk, pairs)
+        except (ValueError, OSError) as e:
+            return await ctx.reply(f"❌ {e}")
+        return await ctx.reply(_playoff_instructions(wk))
+    # Preserve legacy manual seeding for non-playoff weeks.
+    global _current_week, _current_pairs, _current_matchups
+    _current_week, _current_pairs, _current_matchups = wk, pairs, mapping
+    _save_week_state(wk, pairs, pre_sent=False, advance_time=datetime.now(pytz.utc).isoformat())
     build_week_cache_from_current_state()
     await ctx.reply(f"Seeded WEEK {wk} with {len(pairs)} matchups. No messages posted.")
 
@@ -7082,7 +7247,8 @@ async def on_message(msg):
 
         # ONLY AUTHORIZED_USERS CAN GO PASS HERE
         if msg.author.id not in AUTHORIZED_USERS:
-            return
+            if not (_playoff_admin(msg.author.id) and re.fullmatch(r"week (19|20|21|23)", msg_text)):
+                return
 
         # =============================  This DM message cannot ping users or @everyone -  it's on purpose so it won't spam
         # 📢 DM → LOBBY (!send command) - 🏈 **WURD Update**\n
@@ -7132,6 +7298,9 @@ async def on_message(msg):
                 re.fullmatch(pattern_all, msg_text)
         ):
 
+            if _playoff_advance_lock.locked():
+                return await msg.channel.send("A playoff advance is already running.")
+
             # Normalize what we pass into the scheduler
             norm = msg_text.upper()
             if re.fullmatch(pattern_pre, msg_text):
@@ -7157,6 +7326,64 @@ async def on_message(msg):
 
             # Parse week early so PRE 4 can bypass Wurd24Scheduler
             parsed_week = parse_week_token(msg_text)
+
+            if parsed_week in PLAYOFF_COUNTS:
+                if TEST:
+                    return await msg.channel.send("TEST mode: no playoff advance performed.")
+                if _playoff_advance_lock.locked():
+                    return await msg.channel.send("A playoff advance is already running.")
+                async with _playoff_advance_lock:
+                    try:
+                        pending = _load_playoff_pending()
+                        if not pending or pending.get("week") != parsed_week:
+                            raise ValueError("No matching playoff setup. Run !seed_advance first.")
+                        if pending.get("base_week") != _current_week:
+                            raise ValueError("Current week changed since setup. Run !seed_advance again.")
+                        pairs = [tuple(p) for p in pending["pairs"]]
+                        _validate_playoff_pairs(parsed_week, pairs)
+                        guild = bot.get_guild(GUILD_ID)
+                        channel = bot.get_channel(1149401984466681856)
+                        if not guild or not channel or not isinstance(guild.get_channel(CATEGORY_ID), nextcord.CategoryChannel):
+                            raise ValueError("Required Discord channels are unavailable.")
+                        if not nextcord.utils.get(guild.roles, name=ADMIN_ROLE_NAME):
+                            raise ValueError("Admin role missing; no channels changed.")
+                        if _current_week != {19:18,20:19,21:20,23:21}[parsed_week]:
+                            raise ValueError("Requested round is not the next playoff round according to the bot’s current week.")
+                    except (ValueError, OSError, KeyError, TypeError) as e:
+                        return await msg.channel.send(f"❌ {e}")
+                    previous_week = {19:18,20:19,21:20,23:21}[parsed_week]
+                    await _record_no_communication_for_week(guild, previous_week, notify_channel=bot.get_channel(COMMISSIONER_ADVANCE_CHANNEL_ID), finalize_week=True)
+                    await delete_category_channels(guild)
+                    if guild.get_channel(CATEGORY_ID).text_channels:
+                        return await msg.channel.send("❌ Some old channels could not be deleted. Check bot permissions and retry.")
+                    channel_activity_tracker.clear()
+                    _maybe_reset_no_comm_for_new_season(parsed_week, previous_week)
+                    _current_week = parsed_week
+                    _current_pairs = pairs
+                    _current_matchups = {a:b for pair in pairs for a,b in (pair, pair[::-1])}
+                    _save_week_state(parsed_week, pairs, pre_sent=False, advance_time=datetime.now(pytz.utc).isoformat())
+                    advance = (datetime.now(pytz.timezone("US/Arizona")) + timedelta(hours=48)).replace(hour=17, minute=0, second=0, microsecond=0)
+                    write_advance_file(advance, parsed_week)
+                    owners = {extract_team_from_nick(m.display_name or ""): m.id for m in guild.members if not m.bot}
+                    lines = [f"WEEK {parsed_week} — {_advance_week_label(parsed_week)}"]
+                    failed_channels = []
+                    for a,b in pairs:
+                        lines.append(f"{a.title()}({'U' if a in owners else 'C'}) vs {b.title()}({'U' if b in owners else 'C'})")
+                        members = [owners[t] for t in (a,b) if t in owners]
+                        if members:
+                            await create_channel_helper(guild, team_name=f"{a.lower()}-{b.lower()}", member_ids=members, message_content=f"Welcome to the {a} vs {b} playoff matchup!")
+                            await asyncio.sleep(0.8)
+                            if not nextcord.utils.get(guild.get_channel(CATEGORY_ID).text_channels, name=f"{a.lower()}-{b.lower()}"):
+                                failed_channels.append(f"{a} vs {b}")
+                    await channel.send("@everyone\n" + "\n".join(lines) + f"\n\nNext advance: **{advance.strftime('%A, %b %d @ %I:%M %p')} AZ**", allowed_mentions=EVERYONE_MENTIONS)
+                    build_week_cache_from_current_state()
+                    os.remove(PLAYOFF_PENDING_FILE)
+                    asyncio.create_task(trigger_companion_export())
+                    if failed_channels:
+                        await msg.channel.send("⚠️ Week advanced, but these channels could not be created: " + ", ".join(failed_channels) + ". Check permissions and create them manually.")
+                    else:
+                        await msg.channel.send(f"✅ {_advance_week_label(parsed_week)} Discord advance complete.")
+                    return
 
             # PRE 4 is cut week / no games.
             # Do not call Wurd24Scheduler because it has no PRE 4 schedule block.

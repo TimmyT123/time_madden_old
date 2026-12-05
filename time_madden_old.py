@@ -1,4 +1,5 @@
-# VERSION: time_madden_old_v22.9.py
+# VERSION: time_madden_old_v22.10.py
+# v22.10: Untimed playoffs; repair existing playoff deadline displays on startup.
 # v22.9: Guided playoff seed_advance with pending matchups and explicit DM advance.
 # v22.8: Mark regular-season division games; hide ownership in all schedules; preserve advance parsing.
 # v22.7: Refresh flyer team IDs per request, pass live week, and reject incomplete poster data.
@@ -749,6 +750,8 @@ def _load_scheduled_advance_info() -> dict | None:
             data = json.load(f)
         if not isinstance(data, dict) or not data.get("advance_time_iso"):
             return None
+        if int(data.get("current_week", data.get("week", 0))) in PLAYOFF_WEEKS:
+            return None
         return data
     except FileNotFoundError:
         return None
@@ -1014,13 +1017,16 @@ async def commissioner_advance_reminder_loop():
 def write_advance_file(advance_dt, week):
     try:
         advance_to_week = _next_advance_week(week)
+        if week in PLAYOFF_WEEKS:
+            advance_dt = None
+        display = advance_dt.strftime("%A, %b %d @ ~%I:%M %p AZ") if advance_dt else "TBD — Playoffs"
         data = {
             "week": week,  # kept for compatibility with existing readers
             "current_week": week,
             "advance_to_week": advance_to_week,
-            "advance_time_iso": advance_dt.isoformat(),
-            "advance_display": advance_dt.strftime("%A, %b %d @ ~%I:%M %p AZ"),
-            "status_text": f"Next Advance: {advance_dt.strftime('%A, %b %d @ ~%I:%M %p AZ')}",
+            "advance_time_iso": advance_dt.isoformat() if advance_dt else None,
+            "advance_display": display,
+            "status_text": f"Next Advance: {display}",
             "updated_at": datetime.now(pytz.timezone("US/Arizona")).isoformat()
         }
 
@@ -6386,7 +6392,15 @@ async def advance_command(ctx):
     info = _load_scheduled_advance_info()
     state = _load_week_state()
 
-    if info:
+    if state.get("week") in PLAYOFF_WEEKS:
+        current_week = state["week"]
+        lines_out = [
+            "🏈 **WURD Advance**",
+            f"**Current:** {_advance_week_label(current_week)}",
+            f"**Next:** {_advance_week_label(_next_advance_week(current_week))}",
+            "**Next advance:** TBD — Playoffs",
+        ]
+    elif info:
         current_week = info.get("current_week", info.get("week"))
         advance_to = info.get("advance_to_week", _next_advance_week(current_week))
         try:
@@ -6694,6 +6708,41 @@ async def debug_advance(ctx):
     await ctx.send(f"Current matchups: {_current_matchups}")
 
 
+async def _repair_playoff_deadline(guild, week, pairs):
+    """Remove v22.9's timed playoff notices without recreating channels or pinging users."""
+    if week not in PLAYOFF_WEEKS:
+        return
+    write_advance_file(None, week)
+    announcement = bot.get_channel(1149401984466681856)
+    header = f"WEEK {week} — {_advance_week_label(week)}"
+    if announcement:
+        try:
+            async for message in announcement.history(limit=100):
+                content = message.content or ""
+                if message.author.id != bot.user.id or not content.startswith("@everyone\n" + header + "\n"):
+                    continue
+                cleaned = re.sub(r"\n\nNext advance: \*\*[^\n]+\*\*$", "", content)
+                if cleaned != content:
+                    await message.edit(content=cleaned, allowed_mentions=AllowedMentions.none())
+                break
+        except Exception as e:
+            logger.warning("Could not repair playoff announcement: %s", e)
+    category = guild.get_channel(CATEGORY_ID)
+    names = {f"{a.lower()}-{b.lower()}" for pair in pairs for a,b in (pair, pair[::-1])}
+    if isinstance(category, nextcord.CategoryChannel):
+        for channel in category.text_channels:
+            if channel.name not in names:
+                continue
+            try:
+                # Deadline is posted near the beginning of the matchup channel.
+                async for message in channel.history(limit=30, oldest_first=True):
+                    if message.author.id == bot.user.id and re.fullmatch(r"🕐 \*\*ADVANCE: [^\n]+\*\*", message.content or ""):
+                        await message.delete()
+            except Exception as e:
+                logger.warning("Could not remove playoff deadline in %s: %s", channel.name, e)
+    logger.info("Playoff deadline repair checked for week %s", week)
+
+
 # Event handler for bot login and startup details
 @bot.event
 async def on_ready():
@@ -6721,6 +6770,13 @@ async def on_ready():
     except Exception as e:
         logger.error(f"Error during bot startup: {e}")
         return
+
+    # Repair any existing timed playoff notices before starting reminder loops.
+    try:
+        saved = _load_week_state()
+        await _repair_playoff_deadline(guild, int(saved.get("week", 0)), saved.get("matchups", []))
+    except Exception as e:
+        logger.warning("Playoff deadline startup repair failed: %s", e)
 
     # Register persistent scheduling buttons on every startup/reconnect.
     if not game_scheduler_view_registered:
@@ -7362,8 +7418,7 @@ async def on_message(msg):
                     _current_pairs = pairs
                     _current_matchups = {a:b for pair in pairs for a,b in (pair, pair[::-1])}
                     _save_week_state(parsed_week, pairs, pre_sent=False, advance_time=datetime.now(pytz.utc).isoformat())
-                    advance = (datetime.now(pytz.timezone("US/Arizona")) + timedelta(hours=48)).replace(hour=17, minute=0, second=0, microsecond=0)
-                    write_advance_file(advance, parsed_week)
+                    write_advance_file(None, parsed_week)
                     owners = {extract_team_from_nick(m.display_name or ""): m.id for m in guild.members if not m.bot}
                     lines = [f"WEEK {parsed_week} — {_advance_week_label(parsed_week)}"]
                     failed_channels = []
@@ -7375,7 +7430,7 @@ async def on_message(msg):
                             await asyncio.sleep(0.8)
                             if not nextcord.utils.get(guild.get_channel(CATEGORY_ID).text_channels, name=f"{a.lower()}-{b.lower()}"):
                                 failed_channels.append(f"{a} vs {b}")
-                    await channel.send("@everyone\n" + "\n".join(lines) + f"\n\nNext advance: **{advance.strftime('%A, %b %d @ %I:%M %p')} AZ**", allowed_mentions=EVERYONE_MENTIONS)
+                    await channel.send("@everyone\n" + "\n".join(lines), allowed_mentions=EVERYONE_MENTIONS)
                     build_week_cache_from_current_state()
                     os.remove(PLAYOFF_PENDING_FILE)
                     asyncio.create_task(trigger_companion_export())

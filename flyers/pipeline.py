@@ -1,4 +1,4 @@
-# pipeline.py — WURD current-season flyer fix v1.1
+# pipeline.py — WURD current-season flyer fix v1.2
 async def handle_game_stream_post(bot, msg):
     import sys
     state = sys.modules["__main__"]
@@ -74,7 +74,7 @@ async def handle_game_stream_post(bot, msg):
         # Decide AI or static
         use_ai = state.should_use_ai_flyer(week, t1, t2)
 
-        flyer_prompt = state.build_flyer_image_prompt(flyer_data) if (flyer_data and use_ai) else None
+        flyer_prompt = state.build_flyer_image_prompt(flyer_data, left_id=first_id, right_id=second_id, week=week) if (flyer_data and use_ai) else None
 
         flyer_path, flyer_source = state.generate_flyer_with_fallback(
             week=week or 0,

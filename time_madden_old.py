@@ -1,4 +1,5 @@
-# VERSION: time_madden_old_v22.10.py
+# VERSION: time_madden_old_v22.11.py
+# v22.11: Explicit flyer display order and live round heading in forum path.
 # v22.10: Untimed playoffs; repair existing playoff deadline displays on startup.
 # v22.9: Guided playoff seed_advance with pending matchups and explicit DM advance.
 # v22.8: Mark regular-season division games; hide ownership in all schedules; preserve advance parsing.
@@ -2401,7 +2402,7 @@ async def on_thread_create(thread: nextcord.Thread):
 
     if flyer_data and use_ai:
         flyer_caption = build_flyer_caption(flyer_data)
-        flyer_prompt = build_flyer_image_prompt(flyer_data)
+        flyer_prompt = build_flyer_image_prompt(flyer_data, left_id=home_id, right_id=away_id, week=week)
     else:
         flyer_caption = None
         flyer_prompt = None  # forces static fallback

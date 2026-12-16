@@ -1,4 +1,5 @@
-# poster.py
+# poster.py — v1.1
+# Add postseason anthem link to live flyer captions, including late-link edits.
 import asyncio
 import logging
 
@@ -29,12 +30,18 @@ def build_discord_caption(
 
     prefix = "@everyone\n" if include_everyone else ""
 
+    anthem = (
+        "\n\n🎺 **Official WURD Playoff Anthem**\n"
+        "[Listen to Who’s UR Daddy](https://wurd-madden.com/#wurd-anthem)"
+        if link and week in {19, 20, 21, 23} else ""
+    )
+
     return (
         f"{prefix}"
         f"{header}\n"
         f"{t1} vs {t2}\n"
         f"Streamer: {streamer}\n"
-        f"{link_line}"
+        f"{link_line}{anthem}"
     )
 
 

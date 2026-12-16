@@ -1,4 +1,5 @@
-# VERSION: time_madden_old_v22.11.py
+# VERSION: time_madden_old_v22.12.py
+# v22.12: Fix forum flyer call to match poster signature; anthem handled by shared poster.
 # v22.11: Explicit flyer display order and live round heading in forum path.
 # v22.10: Untimed playoffs; repair existing playoff deadline displays on startup.
 # v22.9: Guided playoff seed_advance with pending matchups and explicit DM advance.
@@ -2432,8 +2433,7 @@ async def on_thread_create(thread: nextcord.Thread):
         t1,
         t2,
         streamer_display,
-        link,
-        EVERYONE_MENTIONS
+        link
     )
 
     # Keep dedupe key sorted so A/B == B/A for registry only

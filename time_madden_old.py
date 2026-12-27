@@ -1,4 +1,5 @@
-# VERSION: time_madden_old_v22.19.py
+# VERSION: time_madden_old_v22.20.py
+# v22.20: Align reminders and AP bulletins with no-FW rules; show 72-hour playoff completion deadlines without automating outcomes; expand rule manager pages.
 # v22.19: Insert rules after the selected rule, renumber the remainder, and keep published rule posts in order.
 # v22.18: Label the interactive rule deletion and confirmation controls Delete/Archive Rule.
 # v22.17: Private interactive rule manager with browse/edit/archive/add/sync controls and safe concurrent edits.
@@ -168,6 +169,7 @@ WURD_LOGO_PATH = "flyers/assets/wurd_logo.png"
 
 ADVANCE_INFO_FILE = "/home/pi/projects/advance_info.json"
 ADVANCE_HOUR_AZ = 15  # Standard timed advance target: 3 PM Arizona.
+PLAYOFF_DEADLINE_HOURS = 72  # Completion deadline, not an automatic advance or forfeit.
 
 # ===============================
 # AI GAME-CHANNEL SCHEDULING ASSISTANT
@@ -708,12 +710,14 @@ async def pre_advance_reminder_loop():
                             "If one player has not communicated, they have 30 minutes "
                             "from this reminder to respond and make a scheduling effort.\n\n"
                             "If they fail to do so, the player who has actively attempted "
-                            "to schedule may notify a commissioner for a CPU Play, FS, or a FW.\n"
+                            "to schedule may notify a Commissioner to request CPU/AP or FS, "
+                            "subject to league rules and Commissioner approval.\n"
                             "⚠️ Simply saying hello or acknowledging this reminder "
                             "does not count as a genuine scheduling effort.\n"
-                            "If neither player has communicated, neither is eligible "
-                            "for a FW. Both may still arrange and play their game "
-                            "before advance.\n\n"
+                            "If neither player has made a genuine scheduling effort, "
+                            "neither is entitled to an FS just for remaining silent. "
+                            "Both may still arrange and play before advance.\n"
+                            "❌ Force Wins (FW) are not permitted.\n\n"
                         )
                     await ch.send(reminder_message, allowed_mentions=AllowedMentions(users=True))
 
@@ -1034,21 +1038,54 @@ def _timed_advance_target(now_az: datetime, *, days: int) -> datetime:
     )
 
 
+def _playoff_deadline(week, state=None) -> datetime | None:
+    """Exact completion deadline from the persisted round-start timestamp.
+
+    Do not infer a new start from a restart, or convert this into a scheduled
+    advance. Commissioners still decide forfeits and when to advance.
+    """
+    if week not in PLAYOFF_WEEKS:
+        return None
+    state = _load_week_state() if state is None else state
+    try:
+        if int(state.get("week", 0)) != week or not state.get("advance_time"):
+            return None
+        start = _parse_scheduled_advance(state["advance_time"])
+        return start + timedelta(hours=PLAYOFF_DEADLINE_HOURS)
+    except (ValueError, TypeError, OverflowError, AttributeError):
+        return None
+
+
+def _playoff_deadline_notice(week) -> str:
+    deadline = _playoff_deadline(week)
+    when = _format_advance_date(deadline) if deadline else "Ask a Commissioner to confirm the round start time"
+    return (
+        f"⏰ **Playoff game deadline:** {when}\n"
+        "Games must be completed within 72 hours. Unplayed games are subject to a Commissioner-determined forfeit. No Force Wins."
+    )
+
+
 def write_advance_file(advance_dt, week):
     try:
         advance_to_week = _next_advance_week(week)
+        deadline = None
         if week in PLAYOFF_WEEKS:
-            advance_dt = None
-        display = advance_dt.strftime("%A, %b %d @ ~%I:%M %p AZ") if advance_dt else "TBD — Playoffs"
+            deadline = _playoff_deadline(week)
+            advance_dt = None  # Keep manual playoff advances; this is only a game deadline.
+            display = f"Playoff deadline: {_format_advance_date(deadline)}" if deadline else "TBD — Playoffs (72-hour game deadline)"
+        else:
+            display = advance_dt.strftime("%A, %b %d @ ~%I:%M %p AZ") if advance_dt else "Not scheduled"
         data = {
             "week": week,  # kept for compatibility with existing readers
             "current_week": week,
             "advance_to_week": advance_to_week,
             "advance_time_iso": advance_dt.isoformat() if advance_dt else None,
             "advance_display": display,
-            "status_text": f"Next Advance: {display}",
+            "status_text": display if week in PLAYOFF_WEEKS else f"Next Advance: {display}",
             "updated_at": datetime.now(pytz.timezone("US/Arizona")).isoformat()
         }
+        if week in PLAYOFF_WEEKS:
+            data["playoff_deadline_iso"] = deadline.isoformat() if deadline else None
 
         tmp_file = ADVANCE_INFO_FILE + ".tmp"
 
@@ -1234,7 +1271,7 @@ _PUBLIC_HELP_TEXT = """🏈 **WURD Bot Commands**
 
 📘 **League Information**
 `!rules` — View the league rulebook.
-`!rules 6` or `!rules trades` — Look up a rule by number or topic.
+`!rules 1` or `!rules trades` — Look up a rule by number or topic.
 `!available_teams` — Show available teams.
 
 📅 **Scheduling & Time**
@@ -2636,15 +2673,21 @@ MATCHUP_TZ_MAP = {
 }
 
 def _format_matchup_advance_line(member_info) -> str | None:
-    """Return the scheduled advance in the matchup users' local time zones."""
+    """Return the scheduled advance or playoff deadline in the users' local time zones."""
     info = _load_scheduled_advance_info()
-    if not info or not info.get("advance_time_iso"):
-        return None
-
+    label = "ADVANCE"
     try:
-        advance_dt = _parse_scheduled_advance(info["advance_time_iso"])
+        if info and info.get("advance_time_iso"):
+            advance_dt = _parse_scheduled_advance(info["advance_time_iso"])
+        else:
+            state = _load_week_state()
+            week = int(state.get("week", 0))
+            advance_dt = _playoff_deadline(week, state)
+            if advance_dt is None:
+                return None
+            label = "PLAYOFF GAME DEADLINE"
     except Exception as e:
-        logger.warning(f"Could not format matchup advance line: {e}")
+        logger.warning(f"Could not format matchup deadline line: {e}")
         return None
 
     # Keep each zone only once and preserve the players' channel order.
@@ -2673,13 +2716,13 @@ def _format_matchup_advance_line(member_info) -> str | None:
             f"{dt.strftime('%I:%M %p').lstrip('0')} {code}"
             for code, dt in converted
         )
-        return f"🕐 **ADVANCE: {day} @ {times}**"
+        return f"🕐 **{label}: {day} @ {times}**"
 
     parts = [
         f"{dt.strftime('%A')} @ {dt.strftime('%I:%M %p').lstrip('0')} {code}"
         for code, dt in converted
     ]
-    return f"🕐 **ADVANCE: {' / '.join(parts)}**"
+    return f"🕐 **{label}: {' / '.join(parts)}**"
 
 
 AP_FILE = 'ap_users.json'
@@ -2878,11 +2921,12 @@ def _ap_week_after_advances(start_week, advances=3):
 
 def _ensure_ap_fw_begin_weeks():
     """
-    Lock each AP entry to the league week when CPU/FS/FW begins.
+    Lock each AP entry to the fourth advance (after the initial three).
 
-    New/legacy AP entries that do not yet have ``fw_begin_week`` are assigned
-    from the CURRENT league week + 3 advances. Once written, the value does
-    not move forward when the league advances.
+    The legacy JSON key ``fw_begin_week`` remains for compatibility with existing
+    AP data and any external readers. It no longer denotes FW eligibility.
+    New entries without that value are assigned from the current week + 3
+    advances; once written, the value does not move forward with the league.
     """
     global _AP_MTIME, _AP_CACHE
 
@@ -2934,7 +2978,7 @@ def _ensure_ap_fw_begin_weeks():
         _AP_MTIME = 0
         _AP_CACHE = None
         logger.info(
-            "Locked AP CPU/FS/FW begin weeks using current league week %s.",
+            "Locked AP fourth-advance weeks using current league week %s.",
             _advance_week_label(current_week),
         )
     except Exception as e:
@@ -2971,9 +3015,9 @@ def render_ap_bulletin():
 
         fw_begin_week = u.get("fw_begin_week")
         if fw_begin_week not in (None, ""):
-            lines.append(f"  CPU/FS/FW begins: {_advance_week_label(fw_begin_week)}")
+            lines.append(f"  4th advance begins: {_advance_week_label(fw_begin_week)}")
         else:
-            lines.append("  CPU/FS/FW begins: Week not available")
+            lines.append("  4th advance begins: Week not available")
 
         lines.append(f"  Returns: {human_date(until)}")
 
@@ -2984,7 +3028,9 @@ def render_ap_bulletin():
 
     lines.append("AP opponent options:")
     lines.append("• First 3 advances: CPU or FS.")
-    lines.append("• Beginning with the 4th advance: CPU, FS, or FW with commissioner approval.")
+    lines.append("• Beginning with the 4th advance: Play CPU. If the game cannot be played, contact a Commissioner.")
+    lines.append("❌ Force Wins (FW) are not permitted.")
+    lines.append("🔒 Inactive users or users on AP cannot make trades while in that status.")
 
     return "\n".join(lines).rstrip()
 
@@ -4167,7 +4213,7 @@ def _rules_index_text(data: dict, *, include_admin: bool = False) -> str:
     lines += [
         "",
         "Type `!rules <number>` or a topic name.",
-        "Examples: `!rules 6`, `!rules ap`, `!rules trades`",
+        "Examples: `!rules 1`, `!rules ap`, `!rules trades`",
         "",
         "Full rulebook: **#league-rules**",
     ]
@@ -4194,7 +4240,7 @@ def _rules_admin_help_text() -> str:
     return (
         "🔧 **WURD RULE MANAGEMENT — Admin role only (DM)**\n\n"
         + _rules_management_commands()
-        + "\n\nNormal lookups still work: `!rules 6`, `!rules ap`, etc."
+        + "\n\nNormal lookups still work: `!rules 1`, `!rules ap`, etc."
     )
 
 
@@ -4714,7 +4760,7 @@ class RulePublishConfirmView(nextcord.ui.View):
 class RuleManagerView(nextcord.ui.View):
     """One private, paginated rulebook with controls that act on stable rule IDs."""
 
-    PAGE_SIZE = 10
+    PAGE_SIZE = 25  # Discord select menus allow up to 25 choices.
 
     def __init__(self, user_id: int, data: dict):
         super().__init__(timeout=900)
@@ -4769,13 +4815,24 @@ class RuleManagerView(nextcord.ui.View):
                 lines += ["That rule is no longer active. Select another rule.", ""]
             if visible:
                 lines.append(f"📘 **Active rules {start + 1}–{start + len(visible)} of {len(active)}**")
-                for rule in visible:
-                    title = _rule_clip(str(rule.get("title") or "Untitled Rule"), 100)
-                    lines.append(f"**{rule['number']}.** {title}")
-                lines += ["", "Choose a rule below to read its full wording and edit or delete/archive it."]
+                rule_lines = [
+                    f"**{rule['number']}.** {_rule_clip(str(rule.get('title') or 'Untitled Rule'), 100)}"
+                    for rule in visible
+                ]
+                tail = [
+                    "", "Choose a rule below to read its full wording and edit or delete/archive it.",
+                    "", "**Typed shortcuts**", _rules_management_commands(),
+                ]
+                # Up to 25 full titles in the dropdown; shorten list labels only
+                # when needed to stay below Discord's 2,000-unit message limit.
+                if _rule_utf16_length("\n".join(lines + rule_lines + tail)) > 1950:
+                    budget = 1950 - _rule_utf16_length("\n".join(lines + tail)) - len(rule_lines)
+                    cap = max(1, budget // len(rule_lines))
+                    rule_lines = [_rule_clip(line, cap) for line in rule_lines]
+                lines += rule_lines + tail
             else:
-                lines += ["No active rules. Choose Add New Rule to create one."]
-            lines += ["", "**Typed shortcuts**", _rules_management_commands()]
+                lines += ["No active rules. Choose Add New Rule to create one.",
+                          "", "**Typed shortcuts**", _rules_management_commands()]
             self.content = "\n".join(lines)
 
             if visible:
@@ -7036,11 +7093,14 @@ async def advance_command(ctx):
 
     if state.get("week") in PLAYOFF_WEEKS:
         current_week = state["week"]
+        deadline = _playoff_deadline(current_week, state)
         lines_out = [
             "🏈 **WURD Advance**",
             f"**Current:** {_advance_week_label(current_week)}",
             f"**Next:** {_advance_week_label(_next_advance_week(current_week))}",
-            "**Next advance:** TBD — Playoffs",
+            f"**Game completion deadline:** {_format_advance_date(deadline) if deadline else 'Ask a Commissioner to confirm the round start time'}",
+            "Playoff games must be completed within 72 hours. No Force Wins.",
+            "**Next advance:** Commissioner-managed.",
         ]
     elif info:
         current_week = info.get("current_week", info.get("week"))
@@ -7351,7 +7411,7 @@ async def debug_advance(ctx):
 
 
 async def _repair_playoff_deadline(guild, week, pairs):
-    """Remove v22.9's timed playoff notices without recreating channels or pinging users."""
+    """Refresh the active playoff deadline without recreating channels or pinging users."""
     if week not in PLAYOFF_WEEKS:
         return
     write_advance_file(None, week)
@@ -7364,8 +7424,10 @@ async def _repair_playoff_deadline(guild, week, pairs):
                 if message.author.id != bot.user.id or not content.startswith("@everyone\n" + header + "\n"):
                     continue
                 cleaned = re.sub(r"\n\nNext advance: \*\*[^\n]+\*\*$", "", content)
-                if cleaned != content:
-                    await message.edit(content=cleaned, allowed_mentions=AllowedMentions.none())
+                cleaned = cleaned.split("\n\n⏰ **Playoff game deadline:**", 1)[0]
+                updated = cleaned + "\n\n" + _playoff_deadline_notice(week)
+                if updated != content:
+                    await message.edit(content=updated, allowed_mentions=AllowedMentions.none())
                 break
         except Exception as e:
             logger.warning("Could not repair playoff announcement: %s", e)
@@ -7379,9 +7441,13 @@ async def _repair_playoff_deadline(guild, week, pairs):
                 # Deadline is posted near the beginning of the matchup channel.
                 async for message in channel.history(limit=30, oldest_first=True):
                     if message.author.id == bot.user.id and re.fullmatch(r"🕐 \*\*ADVANCE: [^\n]+\*\*", message.content or ""):
-                        await message.delete()
+                        deadline_line = _format_matchup_advance_line([])
+                        if deadline_line and "PLAYOFF GAME DEADLINE:" in deadline_line:
+                            await message.edit(content=deadline_line, allowed_mentions=AllowedMentions.none())
+                        else:
+                            await message.delete()
             except Exception as e:
-                logger.warning("Could not remove playoff deadline in %s: %s", channel.name, e)
+                logger.warning("Could not refresh playoff deadline in %s: %s", channel.name, e)
     logger.info("Playoff deadline repair checked for week %s", week)
 
 
@@ -7415,7 +7481,7 @@ async def on_ready():
         logger.error(f"Error during bot startup: {e}")
         return
 
-    # Repair any existing timed playoff notices before starting reminder loops.
+    # Refresh existing playoff deadline notices before starting reminder loops.
     try:
         saved = _load_week_state()
         await _repair_playoff_deadline(guild, int(saved.get("week", 0)), saved.get("matchups", []))
@@ -8043,7 +8109,10 @@ async def on_message(msg):
                             await asyncio.sleep(0.8)
                             if not nextcord.utils.get(guild.get_channel(CATEGORY_ID).text_channels, name=f"{a.lower()}-{b.lower()}"):
                                 failed_channels.append(f"{a} vs {b}")
-                    await channel.send("@everyone\n" + "\n".join(lines), allowed_mentions=EVERYONE_MENTIONS)
+                    await channel.send(
+                        "@everyone\n" + "\n".join(lines) + "\n\n" + _playoff_deadline_notice(parsed_week),
+                        allowed_mentions=EVERYONE_MENTIONS,
+                    )
                     build_week_cache_from_current_state()
                     os.remove(PLAYOFF_PENDING_FILE)
                     asyncio.create_task(trigger_companion_export())

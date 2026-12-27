@@ -1,4 +1,5 @@
-# VERSION: time_madden_old_v22.12.py
+# VERSION: time_madden_old_v22.13.py
+# v22.13: Organize public/private help, add !admin, and allow WURD Admin role to manage rules in DM.
 # v22.12: Fix forum flyer call to match poster signature; anthem handled by shared poster.
 # v22.11: Explicit flyer display order and live round heading in forum path.
 # v22.10: Untimed playoffs; repair existing playoff deadline displays on startup.
@@ -84,14 +85,8 @@ AUTHORIZED_USERS = [int(uid.strip()) for uid in os.getenv("AUTHORIZED_USERS", ""
 # ===============================
 # WURD RULES SYSTEM
 # ===============================
-# RULES_AUTHORIZED_USERS should contain only the Discord user IDs allowed to
-# add/edit/delete rules. If omitted, the existing AUTHORIZED_USERS list is used.
-_rules_authorized_env = [
-    int(uid.strip())
-    for uid in os.getenv("RULES_AUTHORIZED_USERS", "").split(",")
-    if uid.strip()
-]
-RULES_AUTHORIZED_USERS = _rules_authorized_env or list(AUTHORIZED_USERS)
+# Rule management is private (DM only) and requires WURD's Admin role.
+# No additional Discord user-ID allowlist is required.
 RULES_FILE = os.getenv("RULES_FILE", "data/rules.json")
 RULES_DEFAULT_FILE = os.getenv("RULES_DEFAULT_FILE", "rules_default.json")
 RULES_CHANNEL_ID = int(os.getenv("RULES_CHANNEL_ID", "0") or 0)
@@ -1187,102 +1182,175 @@ bot = commands.Bot(
 
 
 # ===============================
-# PUBLIC HELP COMMAND
+# PUBLIC HELP AND PRIVATE ADMIN MENU
 # ===============================
+_PUBLIC_HELP_TEXT = """🏈 **WURD Bot Commands**
+
+📘 **League Information**
+`!rules` — View the league rulebook.
+`!rules 6` or `!rules trades` — Look up a rule by number or topic.
+`!available_teams` — Show available teams.
+
+📅 **Scheduling & Time**
+`!advance` — Show the current league stage and next scheduled advance.
+`!playtime <availability>` — Save your availability and update your matchup forum(s).
+Example: `!playtime Weeknights after 7 PM, weekends open`
+`!time` — Show PT, AZ, MT, CT and ET.
+
+📊 **Scouting & Statistics**
+`!team Bills` — Team scouting report (record, OVR, rankings, owner, opponent and top players).
+`!powerrankings` — Show the current WURD Top 10.
+`!leaders` — Show passing, rushing, receiving, sack and interception leaders.
+
+🎮 **Streams & Extras**
+`!stream [team]` — Show your saved stream or another team's, e.g. `!stream Chiefs`.
+`!coinflip` — Flip the WURD coin (Heads = YES, Tails = NO).
+`!help` — Show this command list."""
+
+
+async def _wurd_member(user_id: int):
+    """Resolve a sender against WURD, even when the command is used in DM."""
+    guild = bot.get_guild(GUILD_ID)
+    if guild is None:
+        return None
+    member = guild.get_member(user_id)
+    if member is None:
+        try:
+            member = await guild.fetch_member(user_id)
+        except Exception:
+            return None
+    return member
+
+
+async def _admin_help_sections(user_id: int) -> list[str]:
+    """Only list commands the sender's existing permissions allow."""
+    member = await _wurd_member(user_id)
+    roles = {role.name for role in getattr(member, "roles", [])}
+    is_admin = ADMIN_ROLE_NAME in roles
+    is_commissioner = COMMISSIONER_ROLE_NAME in roles
+    is_authorized = user_id in AUTHORIZED_USERS
+    is_s20_authorized = user_id in WURD_S20_ALLOWED_USERS
+
+    if not (is_admin or is_commissioner or is_authorized or is_s20_authorized):
+        return []
+
+    sections = [
+        "🔒 **WURD Admin Commands** *(Admin role; some commands allow other authorized staff)*\n"
+        "This menu is private. Only commands available to your access level are listed below.\n"
+        "DM me `!admin` to reopen this menu or `!help` for all your commands."
+    ]
+
+    if is_admin:
+        sections.append(
+            "📘 **League Rule Management — Admin role only (DM)**\n"
+            + _rules_management_commands()
+        )
+
+    if is_admin or is_commissioner or is_authorized:
+        sections.append(
+            "👥 **League Member Management**\n"
+            "`!welcome @member` — Welcome an owner in #lobby-talk and record their joining week.\n"
+            "`!nocomm [team/user]` — View current-season no-communication history; "
+            "e.g. `!nocomm Bills`.\n"
+            + (
+                "`!check_users` — Audit team ownership (Admin role; server only)."
+                if is_admin else ""
+            )
+        )
+
+    if is_admin or is_authorized:
+        sections.append(
+            "🏆 **League Advancement**\n"
+            "`!seed_advance` — Guided playoff round and matchup setup. "
+            "Confirm, then follow the DM advance instructions."
+        )
+
+    if is_admin:
+        sections.append(
+            "📢 **League Operations — Admin role (server only)**\n"
+            "`!ap` — Post the AP bulletin."
+        )
+
+    if is_admin or is_authorized:
+        log_access = (
+            "Use in DM or in the server." if is_authorized else
+            "Use in the WURD server; results are sent to your DM."
+        )
+        sections.append(
+            "🔍 **Message Logs**\n"
+            f"{log_access}\n"
+            "`!logs date=YYYY-MM-DD` — Search by date.\n"
+            "`!logs bills-panthers` — Search a matchup forum.\n"
+            "`!logs user=panthers` — Search a user/team.\n"
+            "`!logs forum=\"bills panthers\" limit=100` — Quoted forum name and result limit.\n"
+            "Optional: `date=`, `limit=`; add `here` to return results in the current channel."
+        )
+
+    technical = []
+    if is_admin:
+        technical.extend([
+            "`!rebuild_users` — Rebuild the team ownership file (server only).",
+            "`!debug_advance` — Inspect the current week/matchups (server only).",
+        ])
+    if is_admin or is_authorized:
+        seed_access = "DM or server" if is_authorized else "server only"
+        technical.append(
+            f"`!seed_week <week>` — Manually reset week state (maintenance only; {seed_access})."
+        )
+    if is_s20_authorized:
+        technical.append(
+            "`!s20 week 4` — Export a single regular-season week without advancing (DM only)."
+        )
+    if is_authorized:
+        technical.append(
+            "`!send <message>` — Relay a message to #lobby-talk (DM only)."
+        )
+    if technical:
+        sections.append("⚙️ **Technical Administration — use only when needed**\n" + "\n".join(technical))
+
+    return sections
+
+
+async def _send_admin_help(target, sections: list[str]):
+    """Send intact categories without exceeding Discord's message limit."""
+    message = ""
+    for section in sections:
+        section = section.strip()
+        if message and len(message) + len(section) + 2 > 2000:
+            await target.send(message, allowed_mentions=AllowedMentions.none())
+            message = ""
+        message = f"{message}\n\n{section}" if message else section
+    if message:
+        await target.send(message, allowed_mentions=AllowedMentions.none())
+
+
 @bot.command(name="help", aliases=['commands'])
 async def help_command(ctx):
-    help_text = """🏈 **WURD Bot Commands**
-
-**!rules [number or topic]**
-Shows the WURD league rules.
-Examples: `!rules`, `!rules 6`, `!rules ap`, `!rules trades`
-
-**!available_teams**
-Shows all teams that are currently available.
-
-**!playtime <your availability>**
-Saves your normal Madden availability and updates your matchup forum(s).
-Example: `!playtime Weeknights after 7 PM, weekends open`
-
-**!advance**
-Shows the current league stage and the scheduled next advance.
-
-**!team <team>**
-Shows a team scouting report with record, OVR, rankings, owner, opponent, and top players.
-Examples: `!team Bills`, `!team BUF`, `!team Buffalo`
-
-**!coinflip**
-Flips the WURD coin. Heads = YES. Tails = NO.
-
-**!powerrankings**
-Shows the current WURD Top 10 power rankings.
-
-**!leaders**
-Shows the current league leaders in passing, rushing, receiving, sacks, and interceptions.
-
-**!stream [team]**
-Shows your saved stream, or another team's stream.
-Examples: `!stream`, `!stream Chiefs`
-
-**!time**
-Shows PT, AZ, MT, CT, and ET publicly in the channel where the command is used.
-"""
-
-    # In a DM, authorized users/commissioners also get private admin help.
-    # Public/channel !help stays unchanged so admin commands are not advertised.
+    await ctx.send(_PUBLIC_HELP_TEXT, allowed_mentions=AllowedMentions.none())
+    # Public help never advertises private administrative commands.
     if ctx.guild is None:
-        is_help_admin = False
+        sections = await _admin_help_sections(ctx.author.id)
+        if sections:
+            await _send_admin_help(ctx, sections)
 
-        # AUTHORIZED_USERS works directly in DMs.
+
+@bot.command(name="admin")
+async def admin_command(ctx):
+    sections = await _admin_help_sections(ctx.author.id)
+    if not sections:
+        if ctx.guild is None:
+            await ctx.send("You do not have access to the WURD admin menu.",
+                           allowed_mentions=AllowedMentions.none())
+        return
+    if ctx.guild is None:
+        await _send_admin_help(ctx, sections)
+    else:
+        # Never expose the admin menu in a public channel.
         try:
-            is_help_admin = int(ctx.author.id) in AUTHORIZED_USERS
+            await _send_admin_help(ctx.author, sections)
         except Exception:
-            pass
-
-        # Also honor the configured Admin role by resolving the sender in WURD.
-        if not is_help_admin:
-            try:
-                guild = bot.get_guild(GUILD_ID)
-                member = guild.get_member(ctx.author.id) if guild else None
-                if member:
-                    is_help_admin = any(
-                        role.name == ADMIN_ROLE_NAME for role in member.roles
-                    )
-            except Exception:
-                pass
-
-        if is_help_admin:
-            admin_help = """
-
-🔒 **WURD Admin Commands**
-*These commands are shown only to admins/authorized users who use `!help` in DM.*
-
-**!welcome @member** — Welcome a new owner in #lobby-talk and record their joining week in #new-recruits.
-
-**!nocomm [team/user]** — Show current-season users who never communicated in a User-vs-User game channel.
-
-**!seed_advance** — Select playoff round and matchups using dropdowns. Confirm, then follow the DM advance instructions.
-
-**!logs** — Search the bot message logs.
-
-• `!logs date=YYYY-MM-DD [here]`
-• `!logs forum=bills-panthers [limit=100] [date=YYYY-MM-DD] [here]`
-• `!logs bills-panthers` — shorthand for `forum=`
-• `!logs bills-panthers here`
-• `!logs forum="bills panthers"` — spaces are OK when quoted
-• `!logs user=panthers [limit=50] [date=YYYY-MM-DD] [here]`
-
-**Log notes:**
-• By default, log results are sent by DM.
-• Add `here` to return the results where the command was entered.
-• `limit=` controls how many matching messages are returned.
-"""
-            help_text += admin_help
-
-    # Public help is shown where requested. Authorized DM users receive the
-    # same public help plus the private admin section above.
-    for chunk in split_message(help_text):
-        await ctx.send(chunk, allowed_mentions=AllowedMentions.none())
+            await ctx.send("I couldn't send you a DM. Please enable DMs and message me privately.",
+                           allowed_mentions=AllowedMentions.none())
 
 
 # Link finder + nickname/team parsing (helpers)
@@ -3938,26 +4006,13 @@ def _rules_audit(data: dict, action: str, user_id: int, rule: dict | None = None
 
 
 async def _rules_admin_user(user_id: int) -> bool:
-    """Rule editors must be explicitly allow-listed AND currently have the Admin role."""
+    """Only members of WURD with the Admin role may manage rules."""
     try:
         uid = int(user_id)
-    except Exception:
+    except (TypeError, ValueError):
         return False
 
-    if uid not in RULES_AUTHORIZED_USERS:
-        return False
-
-    guild = bot.get_guild(GUILD_ID)
-    if guild is None:
-        return False
-
-    member = guild.get_member(uid)
-    if member is None:
-        try:
-            member = await guild.fetch_member(uid)
-        except Exception:
-            return False
-
+    member = await _wurd_member(uid)
     return any(role.name == ADMIN_ROLE_NAME for role in getattr(member, "roles", []))
 
 
@@ -3979,28 +4034,28 @@ def _rules_index_text(data: dict, *, include_admin: bool = False) -> str:
     ]
 
     if include_admin:
-        lines += [
-            "",
-            "🔧 **ADMIN RULE MANAGEMENT**",
-            "`!rules manage` — show these controls",
-            "`!rules add` — add a rule using a private form",
-            "`!rules edit <number>` — edit a rule using a private form",
-            "`!rules delete <number>` — archive/delete a public rule",
-            "`!rules publish` — one-time publish of the bot-managed rulebook",
-            "`!rules sync` — manually resync #league-rules",
-        ]
+        lines += ["", "🔧 **ADMIN RULE MANAGEMENT — Admin role only (DM)**",
+                  _rules_management_commands()]
     return "\n".join(lines)
+
+
+def _rules_management_commands() -> str:
+    """Shared command descriptions for !help, !admin and !rules."""
+    return (
+        "`!rules manage` — Open the rule management menu.\n"
+        "`!rules add` — Add a new rule using a private form.\n"
+        "`!rules edit <number or topic>` — Edit a rule, e.g. `!rules edit 6`.\n"
+        "`!rules delete <number or topic>` — Archive a rule after confirmation.\n"
+        "`!rules publish` — First-time publish of the bot-managed #league-rules rulebook.\n"
+        "`!rules sync` — Resync the bot-managed #league-rules messages."
+    )
 
 
 def _rules_admin_help_text() -> str:
     return (
-        "🔧 **WURD RULE MANAGEMENT**\n\n"
-        "`!rules add` — Add a new rule\n"
-        "`!rules edit <number>` — Edit an existing rule\n"
-        "`!rules delete <number>` — Archive a rule after confirmation\n"
-        "`!rules publish` — Publish the first bot-managed copy to #league-rules\n"
-        "`!rules sync` — Resync the bot-managed #league-rules messages\n\n"
-        "Normal lookups still work here too: `!rules 6`, `!rules ap`, etc."
+        "🔧 **WURD RULE MANAGEMENT — Admin role only (DM)**\n\n"
+        + _rules_management_commands()
+        + "\n\nNormal lookups still work: `!rules 6`, `!rules ap`, etc."
     )
 
 
@@ -4405,7 +4460,7 @@ async def rules_command(ctx, *, query: str = ""):
     argument = parts[1].strip() if len(parts) > 1 else ""
     management_actions = {"manage", "add", "edit", "delete", "publish", "sync"}
 
-    # No argument: everyone gets the same public menu. Authorized admins get the
+    # No argument: everyone gets the same public menu. Admin role members get the
     # extra management reminder only when they DM the bot.
     if not query:
         include_admin = (ctx.guild is None and is_rules_admin)

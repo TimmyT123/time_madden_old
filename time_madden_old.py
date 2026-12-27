@@ -1,4 +1,6 @@
-# VERSION: time_madden_old_v22.13.py
+# VERSION: time_madden_old_v22.15.py
+# v22.15: Restrict technical commands to the configured bot maintainer; separate commissioner announcements.
+# v22.14: Add AP website access and save/post instructions to the private Admin menu.
 # v22.13: Organize public/private help, add !admin, and allow WURD Admin role to manage rules in DM.
 # v22.12: Fix forum flyer call to match poster signature; anthem handled by shared poster.
 # v22.11: Explicit flyer display order and live round heading in forum path.
@@ -81,6 +83,15 @@ GAME_CHANNEL_COMMISSIONER_ROLE_NAME = os.getenv(
 ).strip() or "Commissioner"
 # AUTHORIZED_USERS stored as comma-separated string -> convert to list of ints
 AUTHORIZED_USERS = [int(uid.strip()) for uid in os.getenv("AUTHORIZED_USERS", "").split(",") if uid.strip()]  # Bernard and me
+
+# One explicit Discord account may perform technical maintenance. No role or
+# AUTHORIZED_USERS fallback: an unset/invalid value disables the technical commands.
+_maintainer_id_raw = os.getenv("WURD_BOT_MAINTAINER_ID", "").strip()
+WURD_BOT_MAINTAINER_ID = (
+    int(_maintainer_id_raw)
+    if re.fullmatch(r"[0-9]{16,22}", _maintainer_id_raw) and int(_maintainer_id_raw) > 0
+    else None
+)
 
 # ===============================
 # WURD RULES SYSTEM
@@ -1182,6 +1193,29 @@ bot = commands.Bot(
 
 
 # ===============================
+# TECHNICAL COMMAND AUTHORIZATION
+# ===============================
+def _is_bot_maintainer(user_id: int) -> bool:
+    return WURD_BOT_MAINTAINER_ID is not None and user_id == WURD_BOT_MAINTAINER_ID
+
+
+def _maintainer_only(*, server_only: bool = False, dm_only: bool = False):
+    """Fail closed; never grant maintenance because of an Admin role or allowlist."""
+    async def predicate(ctx):
+        if not _is_bot_maintainer(ctx.author.id):
+            return False
+        guild = ctx.guild
+        if guild is not None and guild.id != GUILD_ID:
+            return False
+        if server_only and guild is None:
+            return False
+        if dm_only and guild is not None:
+            return False
+        return True
+    return commands.check(predicate)
+
+
+# ===============================
 # PUBLIC HELP AND PRIVATE ADMIN MENU
 # ===============================
 _PUBLIC_HELP_TEXT = """🏈 **WURD Bot Commands**
@@ -1229,13 +1263,13 @@ async def _admin_help_sections(user_id: int) -> list[str]:
     is_admin = ADMIN_ROLE_NAME in roles
     is_commissioner = COMMISSIONER_ROLE_NAME in roles
     is_authorized = user_id in AUTHORIZED_USERS
-    is_s20_authorized = user_id in WURD_S20_ALLOWED_USERS
+    is_maintainer = _is_bot_maintainer(user_id)
 
-    if not (is_admin or is_commissioner or is_authorized or is_s20_authorized):
+    if not (is_admin or is_commissioner or is_authorized or is_maintainer):
         return []
 
     sections = [
-        "🔒 **WURD Admin Commands** *(Admin role; some commands allow other authorized staff)*\n"
+        "🔒 **WURD Admin Commands** *(Admin role; some commands allow other authorized staff; technical commands are maintainer only)*\n"
         "This menu is private. Only commands available to your access level are listed below.\n"
         "DM me `!admin` to reopen this menu or `!help` for all your commands."
     ]
@@ -1267,8 +1301,18 @@ async def _admin_help_sections(user_id: int) -> list[str]:
 
     if is_admin:
         sections.append(
-            "📢 **League Operations — Admin role (server only)**\n"
-            "`!ap` — Post the AP bulletin."
+            "🏝️ **Auto-Pilot (AP) Management — Admin role**\n"
+            "**AP admin page:** https://wurd-madden.com/admin/ap-users/ui\n"
+            "1. Enter the website Admin Token (obtain it privately from the site administrator). "
+            "Click Refresh from Server before editing.\n"
+            "2. Enter the owner's numeric Discord User ID, Display name, AP Start Date, "
+            "Reason, Return / Until Date and optional Notes. To copy a User ID, "
+            "enable Discord Developer Mode and use Copy User ID.\n"
+            "3. Click **Add / Update List**. For an existing entry, use Edit or Delete.\n"
+            "4. Once all changes are ready, click **Save All & Post to Discord**. "
+            "Verify the new bulletin in #on-vacation-ap.\n"
+            "`!ap` — Manually repost the latest AP bulletin in #on-vacation-ap "
+            "(Admin role; run in the server). It does not create or change AP entries."
         )
 
     if is_admin or is_authorized:
@@ -1286,27 +1330,23 @@ async def _admin_help_sections(user_id: int) -> list[str]:
             "Optional: `date=`, `limit=`; add `here` to return results in the current channel."
         )
 
-    technical = []
-    if is_admin:
-        technical.extend([
-            "`!rebuild_users` — Rebuild the team ownership file (server only).",
-            "`!debug_advance` — Inspect the current week/matchups (server only).",
-        ])
-    if is_admin or is_authorized:
-        seed_access = "DM or server" if is_authorized else "server only"
-        technical.append(
-            f"`!seed_week <week>` — Manually reset week state (maintenance only; {seed_access})."
+    if is_admin or is_commissioner or is_authorized:
+        sections.append(
+            "📢 **Commissioner Announcements (DM)**\n"
+            "`!send <message>` — Relay a message to #lobby-talk without pinging anyone."
         )
-    if is_s20_authorized:
-        technical.append(
-            "`!s20 week 4` — Export a single regular-season week without advancing (DM only)."
+
+    if is_maintainer:
+        sections.append(
+            "🔧 **WURD Technical Administration — Bot Maintainer Only**\n"
+            "`!rebuild_users` — Rebuild the team ownership file (server only).\n"
+            "`!debug_advance` — Inspect the current week/matchups (server only).\n"
+            "`!seed_week <week>` — Manually reset week state (maintenance only; DM or server).\n"
+            "`!s20 week 4` — Export a single regular-season week without advancing (DM only).\n"
+            "`!bot_permissions` — Inspect bot server permissions (server only).\n"
+            "`!bot_channel_permissions` — Inspect bot permissions in the current channel (server only).\n"
+            "`!test_gotw` — Run a test of Game of the Week selection (DM or server)."
         )
-    if is_authorized:
-        technical.append(
-            "`!send <message>` — Relay a message to #lobby-talk (DM only)."
-        )
-    if technical:
-        sections.append("⚙️ **Technical Administration — use only when needed**\n" + "\n".join(technical))
 
     return sections
 
@@ -2225,7 +2265,7 @@ async def check_users(ctx):
 
 
 @bot.command(name="rebuild_users")
-@commands.has_role(ADMIN_ROLE_NAME)
+@_maintainer_only(server_only=True)
 async def rebuild_users(ctx):
     guild = bot.get_guild(GUILD_ID)
     if not guild:
@@ -2333,31 +2373,26 @@ def trigger_macrodroid_advance(kind="gg"):
         logger.error("MacroDroid %s webhook failed: %s", kind, e)
 
 
-# === S20 SINGLE-WEEK REMOTE EXPORT (bot v22.2; authorized DM only) ===
+# === S20 SINGLE-WEEK REMOTE EXPORT (bot maintainer DM only) ===
 # Never use the existing wurd_advance / wurd_week_advance hooks here: those
 # have different purposes and are NOT safe substitutes for single-week export.
 # Set these in the bot .env only AFTER installing a dedicated S20 receiver:
 # WURD_S20_SINGLE_WEEK_WEBHOOK_URL=https://trigger.macrodroid.com/YOUR-S20-DEVICE-ID/wurd_single_week
-# WURD_S20_ALLOWED_USERS=<comma-separated commissioner Discord user IDs>
+# Authorization is now WURD_BOT_MAINTAINER_ID (the old WURD_S20_ALLOWED_USERS
+# list is no longer used).
 WURD_S20_SINGLE_WEEK_WEBHOOK_URL = os.getenv("WURD_S20_SINGLE_WEEK_WEBHOOK_URL", "").strip()
-WURD_S20_ALLOWED_USERS = {
-    int(uid.strip()) for uid in os.getenv("WURD_S20_ALLOWED_USERS", "").split(",")
-    if uid.strip().isdigit()
-}
 _wurd_s20_request_lock = asyncio.Lock()
 
 @bot.group(name="s20", invoke_without_command=True)
+@_maintainer_only(dm_only=True)
 async def wurd_s20(ctx):
-    if ctx.guild is not None or ctx.author.id not in WURD_S20_ALLOWED_USERS:
-        return
     await ctx.send("Use `!s20 week 4` to request a single-week export. This does not advance the league.",
                    allowed_mentions=AllowedMentions.none())
 
 @wurd_s20.command(name="week")
+@_maintainer_only(dm_only=True)
 async def wurd_s20_week(ctx, week: int):
-    # Fail closed: only explicitly authorized accounts in bot DMs.
-    if ctx.guild is not None or ctx.author.id not in WURD_S20_ALLOWED_USERS:
-        return
+    # The subcommand has its own maintainer check, independent of the parent group.
     if not 1 <= week <= 18:
         await ctx.send("Only regular-season Weeks 1–18 are supported for this command.")
         return
@@ -4634,6 +4669,7 @@ def nicknames_to_users_file():
 
 
 @bot.command(name='bot_permissions')
+@_maintainer_only(server_only=True)
 async def bot_permissions(ctx):
     bot_member = ctx.guild.get_member(bot.user.id)  # Get the bot's member object
     permissions = bot_member.guild_permissions  # Get the bot's permissions in the guild
@@ -4643,6 +4679,7 @@ async def bot_permissions(ctx):
     await ctx.send(f"Bot's Guild Permissions: {', '.join(permissions_list)}")
 
 @bot.command(name='bot_channel_permissions')
+@_maintainer_only(server_only=True)
 async def bot_channel_permissions(ctx):
     permissions = ctx.channel.permissions_for(ctx.guild.me)  # Get bot's permissions in the current channel
 
@@ -4739,28 +4776,38 @@ async def playtime_cmd(ctx, *, availability: str = ""):
             pass
 
 @bot.command()
+@_maintainer_only()
 async def test_gotw(ctx):
     print("[CMD] Running GOTW test...")
     await select_games_of_the_week()
     await ctx.send("GOTW test complete (check logs)")
 
-def admin_or_authorized():
-    async def predicate(ctx: commands.Context) -> bool:
-        # DM: allow only if user is on the authorized list
-        if ctx.guild is None:
-            try:
-                return int(ctx.author.id) in AUTHORIZED_USERS
-            except Exception:
-                return False
-        # In-guild: Admin role OR authorized ID
-        is_admin_role = any(r.name == ADMIN_ROLE_NAME for r in ctx.author.roles)
-        is_authorized = False
-        try:
-            is_authorized = int(ctx.author.id) in AUTHORIZED_USERS
-        except Exception:
-            pass
-        return is_admin_role or is_authorized
-    return commands.check(predicate)
+@bot.command(name="send")
+async def send_lobby_command(ctx, *, message: str = ""):
+    """DM relay for WURD commissioners/admins and previously authorized users."""
+    if ctx.guild is not None:
+        return
+    member = await _wurd_member(ctx.author.id)
+    roles = {role.name for role in getattr(member, "roles", [])}
+    if ctx.author.id not in AUTHORIZED_USERS and not roles.intersection(
+        {ADMIN_ROLE_NAME, COMMISSIONER_ROLE_NAME}
+    ):
+        return
+    message = message.strip()
+    if not message:
+        await ctx.send("❌ Please include a message after !send.")
+        return
+    guild = bot.get_guild(GUILD_ID)
+    lobby_channel = get_lobby_talk_channel(guild) if guild else None
+    if not lobby_channel:
+        await ctx.send("❌ Lobby channel not found.")
+        return
+    try:
+        await lobby_channel.send(message, allowed_mentions=AllowedMentions.none())
+        await ctx.send("✅ Sent to #lobby-talk.")
+    except Exception as exc:
+        logger.warning("!send relay failed: %s", exc)
+        await ctx.send("❌ Could not relay the message.")
 
 
 def commissioner_admin_or_authorized():
@@ -4981,7 +5028,7 @@ async def no_communication_command(ctx, *, search: str = ""):
 
 
 @bot.command(name="seed_week")
-@admin_or_authorized()
+@_maintainer_only()
 async def seed_week(ctx, week: int):
     global _current_week, _current_pairs, _current_matchups
     _current_week = week
@@ -5170,7 +5217,12 @@ async def seed_advance(ctx, *, block: str = ""):
         except (ValueError, OSError) as e:
             return await ctx.reply(f"❌ {e}")
         return await ctx.reply(_playoff_instructions(wk))
-    # Preserve legacy manual seeding for non-playoff weeks.
+    # Legacy non-playoff seeding directly changes live state (maintenance only).
+    # Guided playoff staging above remains a regular commissioner/admin duty.
+    if not _is_bot_maintainer(ctx.author.id) or (
+        ctx.guild is not None and ctx.guild.id != GUILD_ID
+    ):
+        return await ctx.reply("Manual non-playoff seeding is restricted to the bot maintainer.")
     global _current_week, _current_pairs, _current_matchups
     _current_week, _current_pairs, _current_matchups = wk, pairs, mapping
     _save_week_state(wk, pairs, pre_sent=False, advance_time=datetime.now(pytz.utc).isoformat())
@@ -6757,7 +6809,7 @@ async def leaders_command(ctx):
 
 ### THIS IS A DEBUGGING COMMAND TEMP
 @bot.command(name="debug_advance")
-@commands.has_role(ADMIN_ROLE_NAME)
+@_maintainer_only(server_only=True)
 async def debug_advance(ctx):
     await ctx.send(f"Current week: {_current_week}")
     await ctx.send(f"Current pairs: {_current_pairs}")
@@ -6821,6 +6873,8 @@ async def on_ready():
             return
 
         logger.info(f"Logged in as {bot.user.name}")
+        if WURD_BOT_MAINTAINER_ID is None:
+            logger.warning("WURD_BOT_MAINTAINER_ID missing or invalid; technical commands are disabled.")
         load_ap_users(force=True)
 
     except Exception as e:
@@ -7224,6 +7278,8 @@ async def on_message(msg):
             if msg.author.id in tracker["member_ids"]:
                 tracker["responses"].add(msg.author.id)  # Mark the member as having responded
         await bot.process_commands(msg)  # Ensure bot commands in on_message are handled
+        if msg.guild is None and re.match(r"^!send(?:\s|$)", msg_text):
+            return  # The registered DM relay has handled this; never enter advance handling.
 
     # ========================================
     # 🤖 AI GAME-CHANNEL SCHEDULING ASSISTANT
@@ -7361,39 +7417,6 @@ async def on_message(msg):
         if msg.author.id not in AUTHORIZED_USERS:
             if not (_playoff_admin(msg.author.id) and re.fullmatch(r"week (19|20|21|23)", msg_text)):
                 return
-
-        # =============================  This DM message cannot ping users or @everyone -  it's on purpose so it won't spam
-        # 📢 DM → LOBBY (!send command) - 🏈 **WURD Update**\n
-        # =============================
-        try:
-            guild = bot.get_guild(GUILD_ID)
-            lobby_channel = get_lobby_talk_channel(guild) if guild else None
-
-            # Only trigger if message starts with !send (case-insensitive)
-            if msg.content.lower().startswith("!send"):
-
-                if not lobby_channel:
-                    await msg.channel.send("❌ Lobby channel not found.")
-                    return
-
-                # Safe removal of command
-                parts = msg.content.split(" ", 1)
-
-                if len(parts) < 2:
-                    await msg.channel.send("❌ Please include a message after !send.")
-                    return
-
-                text = parts[1].strip()
-
-                await lobby_channel.send(
-                    f"{text}"
-                )  # 🏈 **WURD Update**\n
-
-                await msg.channel.send("✅ Sent to lobby-chat.")
-                return
-
-        except Exception as e:
-            logger.warning(f"!send relay failed: {e}")
 
         nicknames_to_users_file()  # Call function to save users with matching team names.  This updates discord teams to wurd24users.csv
 

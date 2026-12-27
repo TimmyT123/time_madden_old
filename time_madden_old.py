@@ -1,4 +1,5 @@
-# VERSION: time_madden_old_v22.15.py
+# VERSION: time_madden_old_v22.16.py
+# v22.16: Set standard timed league advances to 3 PM Arizona, retaining 24/48-hour cycles and untimed playoffs.
 # v22.15: Restrict technical commands to the configured bot maintainer; separate commissioner announcements.
 # v22.14: Add AP website access and save/post instructions to the private Admin menu.
 # v22.13: Organize public/private help, add !admin, and allow WURD Admin role to manage rules in DM.
@@ -163,6 +164,7 @@ TEAM_NAME_TO_ID = {}
 WURD_LOGO_PATH = "flyers/assets/wurd_logo.png"
 
 ADVANCE_INFO_FILE = "/home/pi/projects/advance_info.json"
+ADVANCE_HOUR_AZ = 15  # Standard timed advance target: 3 PM Arizona.
 
 # ===============================
 # AI GAME-CHANNEL SCHEDULING ASSISTANT
@@ -1020,6 +1022,13 @@ async def commissioner_advance_reminder_loop():
         except Exception as e:
             logger.warning(f"commissioner_advance_reminder_loop error: {e}")
             await asyncio.sleep(120)
+
+
+def _timed_advance_target(now_az: datetime, *, days: int) -> datetime:
+    """Keep the existing league cadence, using the configured Arizona clock time."""
+    return (now_az + timedelta(days=days)).replace(
+        hour=ADVANCE_HOUR_AZ, minute=0, second=0, microsecond=0
+    )
 
 
 def write_advance_file(advance_dt, week):
@@ -7565,8 +7574,7 @@ async def on_message(msg):
                     _current_matchups = {}
 
                     now_az = datetime.now(pytz.timezone("US/Arizona"))
-                    target = now_az + timedelta(hours=24)
-                    advance = target.replace(hour=17, minute=0, second=0, microsecond=0)
+                    advance = _timed_advance_target(now_az, days=1)
 
                     write_advance_file(advance, parsed_week)
 
@@ -7625,14 +7633,13 @@ async def on_message(msg):
                         # Preseason weeks are negative: -3, -2, -1
                         is_preseason = parsed_week is not None and parsed_week < 0
 
+                        advance = _timed_advance_target(now_az, days=1 if is_preseason else 2)
+                        target_clock = advance.strftime("%I %p").lstrip("0")
                         if is_preseason:
-                            target = now_az + timedelta(hours=24)  # 1 day for preseason
-                            timing_note = "This is the preseason 24-hour target time (around 5 PM Arizona)."
+                            timing_note = f"This is the preseason 24-hour target time (around {target_clock} Arizona)."
                         else:
-                            target = now_az + timedelta(hours=48)  # 2 days for season
-                            timing_note = "This is the normal 48-hour target time (around 5 PM Arizona)."
+                            timing_note = f"This is the normal 48-hour target time (around {target_clock} Arizona)."
 
-                        advance = target.replace(hour=17, minute=0, second=0, microsecond=0)
                         write_advance_file(advance, parsed_week)
 
                         advance_block = (

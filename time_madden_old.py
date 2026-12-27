@@ -1,4 +1,5 @@
-# VERSION: time_madden_old_v22.16.py
+# VERSION: time_madden_old_v22.17.py
+# v22.17: Private interactive rule manager with browse/edit/archive/add/sync controls and safe concurrent edits.
 # v22.16: Set standard timed league advances to 3 PM Arizona, retaining 24/48-hour cycles and untimed playoffs.
 # v22.15: Restrict technical commands to the configured bot maintainer; separate commissioner announcements.
 # v22.14: Add AP website access and save/post instructions to the private Admin menu.
@@ -1360,17 +1361,30 @@ async def _admin_help_sections(user_id: int) -> list[str]:
     return sections
 
 
-async def _send_admin_help(target, sections: list[str]):
+async def _send_admin_help(target, sections: list[str], user_id=None):
     """Send intact categories without exceeding Discord's message limit."""
+    launcher = (
+        RuleManagerLauncher(user_id)
+        if user_id is not None and await _rules_admin_user(user_id) else None
+    )
+
+    async def send_chunk(message):
+        nonlocal launcher
+        kwargs = {"allowed_mentions": AllowedMentions.none()}
+        if launcher is not None:
+            kwargs["view"] = launcher
+            launcher = None
+        await target.send(message, **kwargs)
+
     message = ""
     for section in sections:
         section = section.strip()
         if message and len(message) + len(section) + 2 > 2000:
-            await target.send(message, allowed_mentions=AllowedMentions.none())
+            await send_chunk(message)
             message = ""
         message = f"{message}\n\n{section}" if message else section
     if message:
-        await target.send(message, allowed_mentions=AllowedMentions.none())
+        await send_chunk(message)
 
 
 @bot.command(name="help", aliases=['commands'])
@@ -1380,7 +1394,7 @@ async def help_command(ctx):
     if ctx.guild is None:
         sections = await _admin_help_sections(ctx.author.id)
         if sections:
-            await _send_admin_help(ctx, sections)
+            await _send_admin_help(ctx, sections, ctx.author.id)
 
 
 @bot.command(name="admin")
@@ -1392,11 +1406,11 @@ async def admin_command(ctx):
                            allowed_mentions=AllowedMentions.none())
         return
     if ctx.guild is None:
-        await _send_admin_help(ctx, sections)
+        await _send_admin_help(ctx, sections, ctx.author.id)
     else:
         # Never expose the admin menu in a public channel.
         try:
-            await _send_admin_help(ctx.author, sections)
+            await _send_admin_help(ctx.author, sections, ctx.author.id)
         except Exception:
             await ctx.send("I couldn't send you a DM. Please enable DMs and message me privately.",
                            allowed_mentions=AllowedMentions.none())
@@ -3889,7 +3903,14 @@ def _load_rules_data() -> dict:
         data.setdefault("rules_channel_id", None)
         data.setdefault("index_message_id", None)
         data.setdefault("audit_log", [])
+        ids = set()
         for rule in data["rules"]:
+            if not isinstance(rule, dict) or not isinstance(rule.get("id"), (str, int)):
+                raise ValueError("Rules must have unique non-empty IDs")
+            rule_id = str(rule["id"])
+            if not rule_id.strip() or rule_id in ids:
+                raise ValueError("Rules must have unique non-empty IDs")
+            ids.add(rule_id)
             rule.setdefault("active", True)
             rule.setdefault("aliases", [])
             rule.setdefault("discord_message_id", None)
@@ -3899,14 +3920,16 @@ def _load_rules_data() -> dict:
         return data
     except FileNotFoundError:
         logger.error("Rules file not found: %s", RULES_FILE)
-        return {"schema_version": 2, "rules": [], "sync_enabled": False, "audit_log": []}
+        return {"schema_version": 2, "rules": [], "sync_enabled": False, "audit_log": [], "_load_error": True}
     except Exception as e:
         logger.error("Could not load rules data: %s", e)
-        return {"schema_version": 2, "rules": [], "sync_enabled": False, "audit_log": []}
+        return {"schema_version": 2, "rules": [], "sync_enabled": False, "audit_log": [], "_load_error": True}
 
 
 def _save_rules_data(data: dict, *, backup: bool = True) -> None:
     """Atomically save rules.json. Keep one .bak copy of the previous file."""
+    if data.get("_load_error"):
+        raise ValueError("Cannot save unavailable rule data")
     parent = os.path.dirname(RULES_FILE)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -4060,6 +4083,76 @@ async def _rules_admin_user(user_id: int) -> bool:
     return any(role.name == ADMIN_ROLE_NAME for role in getattr(member, "roles", []))
 
 
+async def _rules_private_interaction(interaction, user_id: int) -> bool:
+    return (
+        interaction.guild is None
+        and interaction.user.id == user_id
+        and await _rules_admin_user(interaction.user.id)
+    )
+
+
+def _rule_utf16_length(value: str) -> int:
+    return len(value.encode("utf-16-le")) // 2
+
+
+def _rule_text_pages(text: str, limit: int) -> list[str]:
+    """Preserve every character; split even an unbroken paragraph at Discord-safe limits."""
+    pages = []
+    start = units = 0
+    for i, char in enumerate(text):
+        width = 2 if ord(char) > 0xFFFF else 1
+        if units + width > limit:
+            pages.append(text[start:i])
+            start, units = i, 0
+        units += width
+    if start < len(text):
+        pages.append(text[start:])
+    return pages or [""]
+
+
+def _rule_clip(text: str, limit: int) -> str:
+    if _rule_utf16_length(text) <= limit:
+        return text
+    return _rule_text_pages(text, limit - 1)[0] + "…"
+
+
+def _rule_snapshot(rule: dict) -> tuple:
+    """Compare actual wording/aliases, not the changing public rule number or message ID."""
+    return (
+        rule.get("title"), rule.get("content"), tuple(rule.get("aliases", [])),
+        rule.get("updated_at"),
+    )
+
+
+_RULE_EDIT_TOO_LONG = (
+    "This existing rule exceeds Discord's safe edit-form limits. "
+    "Its complete text can still be read here; contact the bot maintainer to edit it without truncation."
+)
+
+
+def _rule_edit_form_fits(rule: dict) -> bool:
+    return (
+        _rule_utf16_length(str(rule.get("title") or "")) <= 100
+        and _rule_utf16_length(str(rule.get("content") or "")) <= 4000
+        and _rule_utf16_length(", ".join(str(a) for a in rule.get("aliases", []))) <= 300
+    )
+
+
+def _rule_archive_prompt(rule: dict) -> str:
+    return (
+        f"⚠️ **Archive/Delete Rule {rule['number']} — {rule['title']}?**\n\n"
+        "It will disappear from the active rulebook and bot-managed #league-rules, "
+        "but its data is retained for recovery."
+    )
+
+
+_RULE_PUBLISH_PROMPT = (
+    "📘 **Publish the bot-managed WURD rulebook?**\n\n"
+    "This will post a new rules index plus one bot-owned message for every active rule in #league-rules.\n"
+    "**It will not delete the old manual messages.**"
+)
+
+
 def _rules_index_text(data: dict, *, include_admin: bool = False) -> str:
     rules = _active_rules(data)
     lines = [
@@ -4086,7 +4179,7 @@ def _rules_index_text(data: dict, *, include_admin: bool = False) -> str:
 def _rules_management_commands() -> str:
     """Shared command descriptions for !help, !admin and !rules."""
     return (
-        "`!rules manage` — Open the rule management menu.\n"
+        "`!rules manage` — Open the interactive rule manager (select, read, edit or archive).\n"
         "`!rules add` — Add a new rule using a private form.\n"
         "`!rules edit <number or topic>` — Edit a rule, e.g. `!rules edit 6`.\n"
         "`!rules delete <number or topic>` — Archive a rule after confirmation.\n"
@@ -4230,14 +4323,16 @@ async def _sync_after_rule_change(data: dict) -> str:
 
 
 async def _send_rules_chunks(target, text: str) -> None:
-    for chunk in split_message(text, max_length=1950):
-        await target.send(chunk, allowed_mentions=AllowedMentions.none())
+    for chunk in _rule_text_pages(text, 1950):
+        if chunk:
+            await target.send(chunk, allowed_mentions=AllowedMentions.none())
 
 
 class RuleAddModal(nextcord.ui.Modal):
-    def __init__(self, user_id: int):
+    def __init__(self, user_id: int, *, manager=None):
         super().__init__(title="Add WURD Rule", timeout=300)
         self.user_id = int(user_id)
+        self.manager = manager
         self.rule_title = nextcord.ui.TextInput(
             label="Rule title",
             placeholder="Example: Salary Cap Rules",
@@ -4262,7 +4357,7 @@ class RuleAddModal(nextcord.ui.Modal):
         self.add_item(self.rule_text)
 
     async def callback(self, interaction: nextcord.Interaction):
-        if interaction.user.id != self.user_id or not await _rules_admin_user(interaction.user.id):
+        if not await _rules_private_interaction(interaction, self.user_id):
             await interaction.response.send_message("⛔ You are not authorized to manage WURD rules.")
             return
 
@@ -4275,6 +4370,9 @@ class RuleAddModal(nextcord.ui.Modal):
         await interaction.response.defer()
         async with RULES_LOCK:
             data = _load_rules_data()
+            if data.get("_load_error"):
+                await interaction.followup.send("❌ Rules data is unavailable. Nothing was saved.")
+                return
             rule = {
                 "number": data.get("next_rule_number", len(_active_rules(data)) + 1),
                 "id": _rules_slug(title, data),
@@ -4297,6 +4395,8 @@ class RuleAddModal(nextcord.ui.Modal):
             f"✅ Added **Rule {rule['number']} — {rule['title']}**.\n{sync_note}",
             allowed_mentions=AllowedMentions.none(),
         )
+        if self.manager:
+            await self.manager.refresh_after_change(rule_id=rule["id"])
 
 
 class RuleAddView(nextcord.ui.View):
@@ -4306,17 +4406,21 @@ class RuleAddView(nextcord.ui.View):
 
     @nextcord.ui.button(label="Add Rule", style=nextcord.ButtonStyle.green, emoji="➕")
     async def add_rule(self, button: nextcord.ui.Button, interaction: nextcord.Interaction):
-        if interaction.user.id != self.user_id or not await _rules_admin_user(interaction.user.id):
+        if not await _rules_private_interaction(interaction, self.user_id):
             await interaction.response.send_message("⛔ This control is not available to you.")
             return
         await interaction.response.send_modal(RuleAddModal(interaction.user.id))
 
 
 class RuleEditModal(nextcord.ui.Modal):
-    def __init__(self, user_id: int, rule: dict):
+    def __init__(self, user_id: int, rule: dict, *, manager=None):
+        if not _rule_edit_form_fits(rule):
+            raise ValueError(_RULE_EDIT_TOO_LONG)
         super().__init__(title=f"Edit Rule {rule.get('number')}", timeout=300)
         self.user_id = int(user_id)
         self.rule_id = str(rule.get("id"))
+        self.expected_rule = _rule_snapshot(rule)
+        self.manager = manager
         self.rule_title = nextcord.ui.TextInput(
             label="Rule title",
             required=True,
@@ -4327,21 +4431,21 @@ class RuleEditModal(nextcord.ui.Modal):
             label="Aliases (comma separated)",
             required=False,
             max_length=300,
-            default_value=", ".join(str(a) for a in rule.get("aliases", []))[:300] or None,
+            default_value=", ".join(str(a) for a in rule.get("aliases", [])) or None,
         )
         self.rule_text = nextcord.ui.TextInput(
             label="Rule text",
             style=nextcord.TextInputStyle.paragraph,
             required=True,
             max_length=4000,
-            default_value=str(rule.get("content") or "")[:4000],
+            default_value=str(rule.get("content") or ""),
         )
         self.add_item(self.rule_title)
         self.add_item(self.aliases)
         self.add_item(self.rule_text)
 
     async def callback(self, interaction: nextcord.Interaction):
-        if interaction.user.id != self.user_id or not await _rules_admin_user(interaction.user.id):
+        if not await _rules_private_interaction(interaction, self.user_id):
             await interaction.response.send_message("⛔ You are not authorized to manage WURD rules.")
             return
 
@@ -4356,7 +4460,10 @@ class RuleEditModal(nextcord.ui.Modal):
             data = _load_rules_data()
             rule = _rule_by_id(data, self.rule_id)
             if rule is None:
-                await interaction.followup.send("❌ That rule no longer exists or has been archived.")
+                await interaction.followup.send("❌ That rule is unavailable or has been archived. Nothing was saved.")
+                return
+            if _rule_snapshot(rule) != self.expected_rule:
+                await interaction.followup.send("⚠️ Someone changed this rule while your form was open. Reopen the rule and try again; nothing was overwritten.")
                 return
 
             rule["title"] = title
@@ -4372,6 +4479,8 @@ class RuleEditModal(nextcord.ui.Modal):
             f"✅ Updated **Rule {rule['number']} — {rule['title']}**.\n{sync_note}",
             allowed_mentions=AllowedMentions.none(),
         )
+        if self.manager:
+            await self.manager.refresh_after_change(rule_id=rule["id"])
 
 
 class RuleEditView(nextcord.ui.View):
@@ -4384,7 +4493,7 @@ class RuleEditView(nextcord.ui.View):
 
     @nextcord.ui.button(label="Edit Rule", style=nextcord.ButtonStyle.blurple, emoji="✏️")
     async def edit_rule(self, button: nextcord.ui.Button, interaction: nextcord.Interaction):
-        if interaction.user.id != self.user_id or not await _rules_admin_user(interaction.user.id):
+        if not await _rules_private_interaction(interaction, self.user_id):
             await interaction.response.send_message("⛔ This control is not available to you.")
             return
         data = _load_rules_data()
@@ -4392,18 +4501,23 @@ class RuleEditView(nextcord.ui.View):
         if rule is None:
             await interaction.response.send_message("❌ That rule no longer exists or has been archived.")
             return
+        if not _rule_edit_form_fits(rule):
+            await interaction.response.send_message(_RULE_EDIT_TOO_LONG)
+            return
         await interaction.response.send_modal(RuleEditModal(interaction.user.id, rule))
 
 
 class RuleDeleteConfirmView(nextcord.ui.View):
-    def __init__(self, user_id: int, rule_id: str):
+    def __init__(self, user_id: int, rule_id: str, *, rule=None, manager=None):
         super().__init__(timeout=180)
         self.user_id = int(user_id)
         self.rule_id = str(rule_id)
+        self.expected_rule = _rule_snapshot(rule) if rule is not None else None
+        self.manager = manager
 
     @nextcord.ui.button(label="Delete / Archive Rule", style=nextcord.ButtonStyle.red, emoji="🗑️")
     async def confirm_delete(self, button: nextcord.ui.Button, interaction: nextcord.Interaction):
-        if interaction.user.id != self.user_id or not await _rules_admin_user(interaction.user.id):
+        if not await _rules_private_interaction(interaction, self.user_id):
             await interaction.response.send_message("⛔ This control is not available to you.")
             return
 
@@ -4412,7 +4526,10 @@ class RuleDeleteConfirmView(nextcord.ui.View):
             data = _load_rules_data()
             rule = _rule_by_id(data, self.rule_id)
             if rule is None:
-                await interaction.followup.send("❌ That rule no longer exists or has already been archived.")
+                await interaction.followup.send("❌ That rule is unavailable or has already been archived. Nothing was deleted.")
+                return
+            if self.expected_rule is not None and _rule_snapshot(rule) != self.expected_rule:
+                await interaction.followup.send("⚠️ This rule changed after you opened the confirmation. Refresh and review it again; nothing was archived.")
                 return
 
             old_number = rule.get("number")
@@ -4437,11 +4554,13 @@ class RuleDeleteConfirmView(nextcord.ui.View):
             f"✅ Archived former **Rule {old_number} — {old_title}**.\n{sync_note}",
             allowed_mentions=AllowedMentions.none(),
         )
+        if self.manager:
+            await self.manager.refresh_after_change(show_list=True)
 
     @nextcord.ui.button(label="Cancel", style=nextcord.ButtonStyle.gray, emoji="✖️")
     async def cancel_delete(self, button: nextcord.ui.Button, interaction: nextcord.Interaction):
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message("This confirmation belongs to another user.")
+        if not await _rules_private_interaction(interaction, self.user_id):
+            await interaction.response.send_message("This private confirmation is not available to you.")
             return
         try:
             await interaction.response.edit_message(content="✅ Delete cancelled.", view=None)
@@ -4451,19 +4570,26 @@ class RuleDeleteConfirmView(nextcord.ui.View):
 
 
 class RulePublishConfirmView(nextcord.ui.View):
-    def __init__(self, user_id: int):
+    def __init__(self, user_id: int, *, manager=None):
         super().__init__(timeout=180)
         self.user_id = int(user_id)
+        self.manager = manager
 
     @nextcord.ui.button(label="Publish Bot-Managed Rulebook", style=nextcord.ButtonStyle.green, emoji="📘")
     async def publish(self, button: nextcord.ui.Button, interaction: nextcord.Interaction):
-        if interaction.user.id != self.user_id or not await _rules_admin_user(interaction.user.id):
+        if not await _rules_private_interaction(interaction, self.user_id):
             await interaction.response.send_message("⛔ This control is not available to you.")
             return
 
         await interaction.response.defer()
         async with RULES_LOCK:
             data = _load_rules_data()
+            if data.get("_load_error"):
+                await interaction.followup.send("❌ Rules data is unavailable. Nothing was published.")
+                return
+            if data.get("sync_enabled", False):
+                await interaction.followup.send("Already published. Use Sync #league-rules to refresh.")
+                return
             data["sync_enabled"] = True
             _rules_audit(data, "publish", interaction.user.id, details="Enabled #league-rules synchronization")
             _save_rules_data(data)
@@ -4488,13 +4614,306 @@ class RulePublishConfirmView(nextcord.ui.View):
             )
         else:
             await interaction.followup.send("❌ Publish failed: " + detail, allowed_mentions=AllowedMentions.none())
+        if self.manager:
+            await self.manager.refresh_after_change()
+
+
+class RuleManagerView(nextcord.ui.View):
+    """One private, paginated rulebook with controls that act on stable rule IDs."""
+
+    PAGE_SIZE = 10
+
+    def __init__(self, user_id: int, data: dict):
+        super().__init__(timeout=900)
+        self.user_id = int(user_id)
+        self.page = 0
+        self.selected_id = None
+        self.text_page = 0
+        self.message = None
+        self.content = ""
+        self.embed = None
+        self._render(data)
+
+    async def interaction_check(self, interaction: nextcord.Interaction) -> bool:
+        if await _rules_private_interaction(interaction, self.user_id):
+            return True
+        await interaction.response.send_message("⛔ This private rule manager is not available to you.")
+        return False
+
+    def _button(self, label, callback, *, row, style=None, disabled=False):
+        button = nextcord.ui.Button(
+            label=label, row=row, style=style or nextcord.ButtonStyle.secondary,
+            disabled=disabled,
+        )
+        button.callback = callback
+        self.add_item(button)
+
+    def _select_rule(self, rule_id):
+        self.selected_id = str(rule_id) if rule_id is not None else None
+        self.text_page = 0
+
+    def _render(self, data: dict):
+        self.clear_items()
+        self.embed = None
+        header = "🔧 **WURD Rule Management — Admin role only (DM)**"
+        if data.get("_load_error"):
+            self.content = header + "\n\n❌ Rules data is unavailable. No changes can be made."
+            self._button("Refresh", self._refresh, row=0)
+            return
+
+        active = _active_rules(data)
+        last_page = max(0, (len(active) - 1) // self.PAGE_SIZE)
+        self.page = min(max(0, self.page), last_page)
+        selected = _rule_by_id(data, self.selected_id) if self.selected_id is not None else None
+
+        if selected is None:
+            missing = self.selected_id is not None
+            self._select_rule(None)
+            start = self.page * self.PAGE_SIZE
+            visible = active[start:start + self.PAGE_SIZE]
+            lines = [header, ""]
+            if missing:
+                lines += ["That rule is no longer active. Select another rule.", ""]
+            if visible:
+                lines.append(f"📘 **Active rules {start + 1}–{start + len(visible)} of {len(active)}**")
+                for rule in visible:
+                    title = _rule_clip(str(rule.get("title") or "Untitled Rule"), 100)
+                    lines.append(f"**{rule['number']}.** {title}")
+                lines += ["", "Choose a rule below to read its full wording and edit or archive it."]
+            else:
+                lines += ["No active rules. Choose Add New Rule to create one."]
+            lines += ["", "**Typed shortcuts**", _rules_management_commands()]
+            self.content = "\n".join(lines)
+
+            if visible:
+                # Use short option values mapped to the stable IDs of this exact page.
+                # A later renumbering cannot redirect an edit to a different rule.
+                ids = [str(rule["id"]) for rule in visible]
+                options = [
+                    nextcord.SelectOption(
+                        label=_rule_clip(f"{rule['number']}. {rule.get('title') or 'Untitled Rule'}", 100),
+                        value=str(i),
+                    ) for i, rule in enumerate(visible)
+                ]
+                select = nextcord.ui.Select(placeholder="Select a rule to view or edit", options=options, row=0)
+
+                async def selected_option(interaction):
+                    self._select_rule(ids[int(select.values[0])])
+                    await self._show(interaction)
+
+                select.callback = selected_option
+                self.add_item(select)
+                self._button("Previous Page", self._previous_page, row=1, disabled=self.page == 0)
+                self._button("Next Page", self._next_page, row=1, disabled=self.page == last_page)
+                self._button("View All Rules", self._browse_all, row=1)
+
+            self._button("Refresh", self._refresh, row=1)
+            self._button("Add New Rule", self._add, row=2, style=nextcord.ButtonStyle.green)
+            if data.get("sync_enabled", False):
+                self._button("Sync #league-rules", self._sync, row=2, style=nextcord.ButtonStyle.blurple)
+            else:
+                self._button("Publish Rulebook", self._publish, row=2, style=nextcord.ButtonStyle.blurple)
+            return
+
+        rid = str(selected["id"])
+        displayed_snapshot = _rule_snapshot(selected)
+        pos = next(i for i, rule in enumerate(active) if str(rule["id"]) == rid)
+        self.page = pos // self.PAGE_SIZE
+        pages = _rule_text_pages(str(selected.get("content") or "(No rule text.)"), 3800)
+        self.text_page = min(max(0, self.text_page), len(pages) - 1)
+        title = _rule_clip(f"Rule {selected['number']} — {selected.get('title') or 'Untitled Rule'}", 250)
+        self.content = header
+        self.embed = nextcord.Embed(title=title, description=pages[self.text_page])
+        footer = f"Rule {pos + 1} of {len(active)}"
+        if len(pages) > 1:
+            footer += f" • Text page {self.text_page + 1} of {len(pages)}"
+        self.embed.set_footer(text=footer)
+
+        # Capture this rule's immutable identifier in the button callbacks.
+        async def edit_selected(interaction):
+            current = _load_rules_data()
+            rule = _rule_by_id(current, rid)
+            if rule is None:
+                await interaction.response.send_message("❌ That rule is no longer available. Refresh the rule manager.")
+                return
+            if _rule_snapshot(rule) != displayed_snapshot:
+                await interaction.response.send_message("⚠️ This rule changed since you viewed it. Review the refreshed wording and click Edit Rule again.")
+                await self.refresh_after_change(rule_id=rid)
+                return
+            if not _rule_edit_form_fits(rule):
+                await interaction.response.send_message(_RULE_EDIT_TOO_LONG)
+                return
+            await interaction.response.send_modal(RuleEditModal(self.user_id, rule, manager=self))
+
+        async def archive_selected(interaction):
+            current = _load_rules_data()
+            rule = _rule_by_id(current, rid)
+            if rule is None:
+                await interaction.response.send_message("❌ That rule is no longer available. Refresh the rule manager.")
+                return
+            if _rule_snapshot(rule) != displayed_snapshot:
+                await interaction.response.send_message("⚠️ This rule changed since you viewed it. Review the refreshed wording before archiving.")
+                await self.refresh_after_change(rule_id=rid)
+                return
+            await interaction.response.send_message(
+                _rule_archive_prompt(rule),
+                view=RuleDeleteConfirmView(self.user_id, rid, rule=rule, manager=self),
+                allowed_mentions=AllowedMentions.none(),
+            )
+
+        if not _rule_edit_form_fits(selected):
+            self.content += "\n⚠️ " + _RULE_EDIT_TOO_LONG
+        self._button("Edit Rule", edit_selected, row=0, style=nextcord.ButtonStyle.blurple,
+                     disabled=not _rule_edit_form_fits(selected))
+        self._button("Archive Rule", archive_selected, row=0, style=nextcord.ButtonStyle.red)
+        self._button("Add New Rule", self._add, row=0, style=nextcord.ButtonStyle.green)
+        self._button("Previous Rule", self._previous_rule, row=1, disabled=pos == 0)
+        self._button("Next Rule", self._next_rule, row=1, disabled=pos == len(active) - 1)
+        self._button("Back to Rules", self._back, row=1)
+        self._button("Refresh", self._refresh, row=1)
+        if len(pages) > 1:
+            self._button("Previous Text Page", self._previous_text, row=2, disabled=self.text_page == 0)
+            self._button("Next Text Page", self._next_text, row=2, disabled=self.text_page == len(pages) - 1)
+
+    async def _show(self, interaction):
+        self._render(_load_rules_data())
+        await interaction.response.defer()
+        try:
+            await interaction.message.edit(
+                content=self.content, embed=self.embed, view=self, allowed_mentions=AllowedMentions.none()
+            )
+        except Exception as exc:
+            logger.warning("Could not update WURD rule manager: %s", exc)
+            await interaction.followup.send("❌ Could not update the menu. DM !rules manage to reopen it.",
+                                            allowed_mentions=AllowedMentions.none())
+
+    async def _previous_page(self, interaction):
+        self.page -= 1
+        await self._show(interaction)
+
+    async def _next_page(self, interaction):
+        self.page += 1
+        await self._show(interaction)
+
+    async def _browse_all(self, interaction):
+        data = _load_rules_data()
+        active = _active_rules(data)
+        self._select_rule(active[0]["id"] if active else None)
+        await self._show(interaction)
+
+    async def _move_rule(self, interaction, step: int):
+        data = _load_rules_data()
+        active = _active_rules(data)
+        ids = [str(rule["id"]) for rule in active]
+        if self.selected_id in ids:
+            pos = ids.index(self.selected_id)
+            self._select_rule(ids[min(max(0, pos + step), len(ids) - 1)])
+        # If deleted concurrently, _render shows the latest list instead.
+        await self._show(interaction)
+
+    async def _previous_rule(self, interaction):
+        await self._move_rule(interaction, -1)
+
+    async def _next_rule(self, interaction):
+        await self._move_rule(interaction, 1)
+
+    async def _back(self, interaction):
+        self._select_rule(None)
+        await self._show(interaction)
+
+    async def _refresh(self, interaction):
+        await self._show(interaction)
+
+    async def _previous_text(self, interaction):
+        self.text_page -= 1
+        await self._show(interaction)
+
+    async def _next_text(self, interaction):
+        self.text_page += 1
+        await self._show(interaction)
+
+    async def _add(self, interaction):
+        if _load_rules_data().get("_load_error"):
+            await interaction.response.send_message("❌ Rules data is unavailable. Nothing was changed.")
+            return
+        await interaction.response.send_modal(RuleAddModal(self.user_id, manager=self))
+
+    async def _publish(self, interaction):
+        data = _load_rules_data()
+        if data.get("_load_error") or data.get("sync_enabled", False):
+            await self._show(interaction)
+            return
+        await interaction.response.send_message(
+            _RULE_PUBLISH_PROMPT,
+            view=RulePublishConfirmView(self.user_id, manager=self),
+            allowed_mentions=AllowedMentions.none(),
+        )
+
+    async def _sync(self, interaction):
+        await interaction.response.defer()
+        async with RULES_LOCK:
+            data = _load_rules_data()
+            if data.get("_load_error"):
+                ok, detail = False, "Rules data is unavailable. Nothing was changed."
+            elif not data.get("sync_enabled", False):
+                ok, detail = False, "Publish the rulebook first."
+            else:
+                ok, detail = await _sync_rules_channel(data)
+        await interaction.followup.send(("✅ " if ok else "❌ ") + detail, allowed_mentions=AllowedMentions.none())
+        await self.refresh_after_change()
+
+    async def refresh_after_change(self, *, rule_id=None, show_list=False):
+        """Keep the same DM message current after a successful form/confirmation."""
+        if not self.message or self.is_finished() or not await _rules_admin_user(self.user_id):
+            return
+        try:
+            if show_list:
+                self._select_rule(None)
+            elif rule_id is not None:
+                self._select_rule(rule_id)
+            self._render(_load_rules_data())
+            await self.message.edit(
+                content=self.content, embed=self.embed, view=self, allowed_mentions=AllowedMentions.none()
+            )
+        except Exception as exc:
+            logger.warning("Could not refresh WURD rule manager: %s", exc)
+
+    async def on_timeout(self):
+        if self.message:
+            try:
+                await self.message.edit(view=None)
+            except Exception:
+                pass
+
+
+async def _open_rule_manager(target, user_id: int, data: dict):
+    view = RuleManagerView(user_id, data)
+    view.message = await target.send(
+        view.content, embed=view.embed, view=view, allowed_mentions=AllowedMentions.none()
+    )
+
+
+class RuleManagerLauncher(nextcord.ui.View):
+    """Direct shortcut on the private !admin / !help message."""
+
+    def __init__(self, user_id: int):
+        super().__init__(timeout=900)
+        self.user_id = int(user_id)
+
+    @nextcord.ui.button(label="Open Rule Manager", emoji="📘", style=nextcord.ButtonStyle.blurple)
+    async def open_rules(self, button: nextcord.ui.Button, interaction: nextcord.Interaction):
+        if not await _rules_private_interaction(interaction, self.user_id):
+            await interaction.response.send_message("⛔ This private rule manager is not available to you.")
+            return
+        await interaction.response.defer()
+        await _open_rule_manager(interaction.user, self.user_id, _load_rules_data())
 
 
 @bot.command(name="rules")
 async def rules_command(ctx, *, query: str = ""):
     query = (query or "").strip()
     data = _load_rules_data()
-    if not data.get("rules"):
+    if data.get("_load_error"):
         await ctx.send("❌ WURD rules data is not available right now.", allowed_mentions=AllowedMentions.none())
         return
 
@@ -4504,11 +4923,12 @@ async def rules_command(ctx, *, query: str = ""):
     argument = parts[1].strip() if len(parts) > 1 else ""
     management_actions = {"manage", "add", "edit", "delete", "publish", "sync"}
 
-    # No argument: everyone gets the same public menu. Admin role members get the
-    # extra management reminder only when they DM the bot.
+    # The public rulebook stays read-only. Admin DMs open the interactive rule list.
     if not query:
-        include_admin = (ctx.guild is None and is_rules_admin)
-        await _send_rules_chunks(ctx, _rules_index_text(data, include_admin=include_admin))
+        if ctx.guild is None and is_rules_admin:
+            await _open_rule_manager(ctx, ctx.author.id, data)
+        else:
+            await _send_rules_chunks(ctx, _rules_index_text(data, include_admin=False))
         return
 
     if action in management_actions:
@@ -4532,7 +4952,7 @@ async def rules_command(ctx, *, query: str = ""):
             return
 
         if action == "manage":
-            await ctx.send(_rules_admin_help_text(), allowed_mentions=AllowedMentions.none())
+            await _open_rule_manager(ctx, ctx.author.id, data)
             return
 
         if action == "add":
@@ -4576,10 +4996,8 @@ async def rules_command(ctx, *, query: str = ""):
                     await ctx.send("❌ I couldn't find that active rule. Type `!rules` to see the list.")
                 return
             await ctx.send(
-                f"⚠️ **Archive/Delete Rule {rule['number']} — {rule['title']}?**\n\n"
-                "It will disappear from `!rules` and from the bot-managed #league-rules channel, "
-                "but its data is retained as an archived rule for recovery.",
-                view=RuleDeleteConfirmView(ctx.author.id, rule["id"]),
+                _rule_archive_prompt(rule),
+                view=RuleDeleteConfirmView(ctx.author.id, rule["id"], rule=rule),
                 allowed_mentions=AllowedMentions.none(),
             )
             return
@@ -4591,19 +5009,21 @@ async def rules_command(ctx, *, query: str = ""):
                 )
                 return
             await ctx.send(
-                "📘 **Publish the bot-managed WURD rulebook?**\n\n"
-                "This will post a new rules index plus one bot-owned message for every active rule in #league-rules.\n"
-                "**It will not delete the old manual messages.**",
+                _RULE_PUBLISH_PROMPT,
                 view=RulePublishConfirmView(ctx.author.id),
                 allowed_mentions=AllowedMentions.none(),
             )
             return
 
         if action == "sync":
-            if not data.get("sync_enabled", False):
-                await ctx.send("Sync is not enabled yet. Use `!rules publish` first.")
-                return
             async with RULES_LOCK:
+                data = _load_rules_data()
+                if data.get("_load_error"):
+                    await ctx.send("Rules data is unavailable. Nothing was synced.")
+                    return
+                if not data.get("sync_enabled", False):
+                    await ctx.send("Sync is not enabled yet. Use `!rules publish` first.")
+                    return
                 ok, detail = await _sync_rules_channel(data)
             await ctx.send(("✅ " if ok else "❌ ") + detail, allowed_mentions=AllowedMentions.none())
             return

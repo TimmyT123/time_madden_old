@@ -1,4 +1,5 @@
-# VERSION: time_madden_old_v22.21.py
+# VERSION: time_madden_old_v22.22.py
+# v22.22: Private Admin team-ownership audit in DM or WURD server, real duplicate-claim detection and explicit errors.
 # v22.21: Private per-Admin temporary AP website access codes, revocation and live role rechecks. Keep owner ADMIN_TOKEN private.
 # v22.20: Align reminders and AP bulletins with no-FW rules; show 72-hour playoff completion deadlines without automating outcomes; expand rule manager pages.
 # v22.19: Insert rules after the selected rule, renumber the remainder, and keep published rule posts in order.
@@ -1340,7 +1341,7 @@ async def _admin_help_sections(user_id: int) -> list[str]:
             "`!nocomm [team/user]` — View current-season no-communication history; "
             "e.g. `!nocomm Bills`.\n"
             + (
-                "`!check_users` — Audit team ownership (Admin role; server only)."
+                "`!check_users` — Audit Discord team claims and duplicates (Admin role; report sent privately; DM or WURD server)."
                 if is_admin else ""
             )
         )
@@ -2268,78 +2269,160 @@ def name_starts_with_team(display_name: str, team_name: str) -> bool:
 
 
 
-@bot.command(name="check_users")
-@commands.has_role(ADMIN_ROLE_NAME)
-async def check_users(ctx):
-    # Load official team list exactly as in NFL_Teams.csv (Title Case)
-    try:
-        with open('NFL_Teams.csv', 'r', encoding='utf-8') as f:
-            official = [ln.strip() for ln in f if ln.strip()]
-    except FileNotFoundError:
-        await ctx.send("NFL_Teams.csv not found on the Pi.")
-        return
+def _check_users_member_label(member) -> str:
+    # Nicknames are user-controlled; keep every label on one line and avoid
+    # letting Markdown in a nickname visually impersonate report headings.
+    name = " ".join(str(member.display_name or member.name or "Unknown").split())
+    name = nextcord.utils.escape_markdown(name)
+    return f"{name} ({member.id})"
 
-    # Build case-insensitive lookup
-    teams_cf = [(t, t.casefold()) for t in official]
+
+def _build_check_users_report(guild, members, official) -> str:
+    """Read-only nickname audit using the bot's existing team-prefix convention."""
+    lookup = {}
+    for title in official:
+        title = title.strip()
+        if title:
+            lookup.setdefault(title.casefold(), title)
+
+    claims = {}
+    unknown = []
+    seen = set()
+    for member in members:
+        if getattr(member, "bot", False) or member.id in seen:
+            continue
+        seen.add(member.id)
+        disp = member.display_name or member.name or ""
+        lead = _leading_alnum_lower(disp)
+        # Same prefix test as the existing team resolver. This is a Discord
+        # nickname claim, not proof of Madden franchise ownership.
+        found = next((title for key, title in lookup.items() if lead.startswith(key)), None)
+        if found is None:
+            unknown.append(member)
+        else:
+            claims.setdefault(found, []).append(member)
+
+    conflicts = {team: owners for team, owners in claims.items() if len(owners) > 1}
+    available = sorted(
+        (title for title in lookup.values() if title not in claims), key=str.casefold
+    )
+    member_count = sum(len(owners) for owners in claims.values())
+    lines = [
+        "**WURD Discord team ownership audit**",
+        f"Server: {nextcord.utils.escape_markdown(guild.name)}",
+        f"Claimed teams: **{len(claims)} of {len(lookup)}**",
+        f"Claiming members: **{member_count}** | Unclaimed teams: **{len(available)}**",
+        f"Duplicate team claims: **{len(conflicts)}**",
+        "This is based on Discord nickname prefixes, not verified in-game Madden ownership.",
+        "",
+    ]
+    if conflicts:
+        lines.append("⚠️ **Conflicts — multiple members claiming the same team**")
+        for team in sorted(conflicts, key=str.casefold):
+            lines.append(f"**{team} ({len(conflicts[team])} claims)**")
+            for member in sorted(conflicts[team], key=lambda m: (m.display_name or m.name or "").casefold()):
+                lines.append(f"• {_check_users_member_label(member)}")
+    else:
+        lines.append("✅ No duplicate team claims detected.")
+
+    lines.extend(["", "**Claimed teams and Discord members**"])
+    if claims:
+        for team in sorted(claims, key=str.casefold):
+            owners = claims[team]
+            lines.append(f"**{team}**" + (" — ⚠️ duplicate claims" if len(owners) > 1 else ""))
+            for member in sorted(owners, key=lambda m: (m.display_name or m.name or "").casefold()):
+                lines.append(f"• {_check_users_member_label(member)}")
+    else:
+        lines.append("No recognized team claims.")
+
+    lines.extend(["", "**Teams without a recognized Discord claim**"])
+    if available:
+        lines.append(", ".join(available))
+    else:
+        lines.append("None.")
+
+    lines.extend(["", f"**Members without a recognized team prefix ({len(unknown)})**",
+                  "Informational only — may include recruits, Queue members and other non-owners."])
+    if unknown:
+        for member in sorted(unknown, key=lambda m: (m.display_name or m.name or "").casefold()):
+            lines.append(f"• {_check_users_member_label(member)}")
+    else:
+        lines.append("None.")
+
+    return "\n".join(lines)
+
+
+@bot.command(name="check_users")
+async def check_users(ctx):
+    # DMs have no guild roles on ctx.author. Resolve the caller against the
+    # WURD server instead, and never send the audit to a shared channel.
+    if ctx.guild is not None and ctx.guild.id != GUILD_ID:
+        await ctx.send("Use this command in WURD or in a private DM.", allowed_mentions=AllowedMentions.none())
+        return
 
     guild = bot.get_guild(GUILD_ID)
     if guild is None:
-        await ctx.send(f"Guild {GUILD_ID} not found.")
+        await ctx.send("❌ WURD is unavailable. Try again after the bot reconnects.", allowed_mentions=AllowedMentions.none())
         return
 
-    claimed_by_user = {}   # team -> member
-    unknown = []           # (member, preview)
-    for m in guild.members:
-        if getattr(m, "bot", False):
-            continue
-        disp = m.display_name or m.name or ""
-        lead = _leading_alnum_lower(disp)
+    try:
+        requester = await guild.fetch_member(ctx.author.id)
+    except nextcord.NotFound:
+        requester = None
+    except Exception as exc:
+        logger.warning("Check users role verification failed (%s)", type(exc).__name__)
+        await ctx.send("❌ Could not verify your WURD Admin role. Try again shortly.", allowed_mentions=AllowedMentions.none())
+        return
+    if requester is None or not any(role.name == ADMIN_ROLE_NAME for role in requester.roles):
+        await ctx.send("⛔ Only WURD members with the Admin role can run this audit.", allowed_mentions=AllowedMentions.none())
+        return
 
-        found_team = None
-        for t_title, t_cf in teams_cf:
-            if lead.startswith(t_cf):
-                found_team = t_title
-                break
+    target = ctx if ctx.guild is None else ctx.author
+    try:
+        with open(Path(__file__).resolve().parent / "NFL_Teams.csv", "r", encoding="utf-8") as f:
+            official = [line.strip() for line in f if line.strip()]
+        if not official:
+            raise ValueError("empty team list")
+    except (OSError, UnicodeError, ValueError) as exc:
+        logger.warning("Check users team list unavailable (%s)", type(exc).__name__)
+        await ctx.send("❌ NFL_Teams.csv is missing, empty, or unreadable. No audit was generated.", allowed_mentions=AllowedMentions.none())
+        return
 
-        if found_team:
-            # first come wins; if you want to detect duplicates, keep a list per team
-            claimed_by_user.setdefault(found_team, m)
-        else:
-            # show the first token-ish for debugging
-            preview = (disp.strip().split(maxsplit=2)[0:2])
-            preview = " ".join(preview) if preview else disp.strip()[:12]
-            unknown.append((m, preview))
+    try:
+        # Acknowledge the command while retrieving a fresh member list.
+        # If the requester cannot receive DMs, stop without publishing data.
+        await target.send("🔎 Checking the current WURD member list…", allowed_mentions=AllowedMentions.none())
+    except Exception:
+        if ctx.guild is not None:
+            await ctx.send("❌ I couldn't send you a DM. Enable DMs and try again.", allowed_mentions=AllowedMentions.none())
+        return
 
-    # Compose report
-    lines = []
-    lines.append(f"**WURD users → teams audit for {guild.name}**")
-    lines.append(f"Claimed teams: {len(claimed_by_user)} | Claiming members: {len(claimed_by_user)}")
-    lines.append("")
-    dupes = []  # populate if you change claimed_by_user to track multiples
-    if dupes:
-        lines.append("Conflicts detected ❗")
-        for team, members in dupes:
-            lines.append(f"- {team}: " + ", ".join(m.display_name for m in members))
-    else:
-        lines.append("No conflicts detected ✅")
-    lines.append("")
+    try:
+        members = [member async for member in guild.fetch_members(limit=None)]
+    except Exception as exc:
+        logger.warning("Check users member fetch failed (%s)", type(exc).__name__)
+        await target.send("❌ Could not retrieve the current member list. No audit was generated.", allowed_mentions=AllowedMentions.none())
+        return
 
-    if unknown:
-        lines.append("__Unknown team-like names (don’t start with an official team)__")
-        for m, prev in unknown:
-            lines.append(f"- {m.display_name} ({m.id}) → “{prev}”")
-        lines.append("")
+    # Avoid disclosing the report if the caller lost access while the member
+    # list was loading. The fetched list includes their current roles.
+    if not any(m.id == ctx.author.id and any(r.name == ADMIN_ROLE_NAME for r in m.roles) for m in members):
+        await target.send("⛔ Your Admin role could not be confirmed. No audit was sent.", allowed_mentions=AllowedMentions.none())
+        return
 
-    # Teams currently considered taken
-    taken = sorted(claimed_by_user.keys())
-    if taken:
-        lines.append("__Teams currently considered taken__")
-        for t in taken:
-            lines.append(f"- {t}")
+    report = _build_check_users_report(guild, members, official)
+    try:
+        for chunk in _rule_text_pages(report, 1950):
+            if chunk:
+                await target.send(chunk, allowed_mentions=AllowedMentions.none())
+    except Exception as exc:
+        logger.warning("Check users report delivery failed (%s)", type(exc).__name__)
+        if ctx.guild is not None:
+            await ctx.send("❌ Couldn't deliver the complete audit by DM. No audit data was posted here.", allowed_mentions=AllowedMentions.none())
+        return
 
-    report = "\n".join(lines)
-    for chunk in split_message(report):
-        await ctx.send(chunk)
+    if ctx.guild is not None:
+        await ctx.send("✅ Team ownership audit sent to your DM.", allowed_mentions=AllowedMentions.none())
 
 
 @bot.command(name="rebuild_users")

@@ -1,4 +1,5 @@
-# VERSION: time_madden_old_v22.20.py
+# VERSION: time_madden_old_v22.21.py
+# v22.21: Private per-Admin temporary AP website access codes, revocation and live role rechecks. Keep owner ADMIN_TOKEN private.
 # v22.20: Align reminders and AP bulletins with no-FW rules; show 72-hour playoff completion deadlines without automating outcomes; expand rule manager pages.
 # v22.19: Insert rules after the selected rule, renumber the remainder, and keep published rule posts in order.
 # v22.18: Label the interactive rule deletion and confirmation controls Delete/Archive Rule.
@@ -41,6 +42,9 @@ import asyncio
 import logging
 import requests
 import hashlib
+import secrets
+import sqlite3
+from contextlib import closing
 import shutil
 
 # Load configuration BEFORE importing modules that read environment variables at import time.
@@ -1352,8 +1356,10 @@ async def _admin_help_sections(user_id: int) -> list[str]:
         sections.append(
             "🏝️ **Auto-Pilot (AP) Management — Admin role**\n"
             "**AP admin page:** https://wurd-madden.com/admin/ap-users/ui\n"
-            "1. Enter the website Admin Token (obtain it privately from the site administrator). "
-            "Click Refresh from Server before editing.\n"
+            "1. Click **Generate My AP Login Code** below. Copy your private code, "
+            "open the AP admin page, paste the code and click **Sign In & Load List**. "
+            "Codes expire after 60 minutes; regenerate or revoke your own code here. "
+            "The site owner's private token is not shared.\n"
             "2. Enter the owner's numeric Discord User ID, Display name, AP Start Date, "
             "Reason, Return / Until Date and optional Notes. To copy a User ID, "
             "enable Discord Developer Mode and use Copy User ID.\n"
@@ -1418,6 +1424,16 @@ async def _send_admin_help(target, sections: list[str], user_id=None):
     message = ""
     for section in sections:
         section = section.strip()
+        # Put AP controls under their own instructions, rather than attaching
+        # them to another admin category or public help message.
+        if section.startswith("🏝️ **Auto-Pilot (AP) Management"):
+            if message:
+                await send_chunk(message)
+                message = ""
+            if user_id is not None and await _rules_admin_user(user_id):
+                await target.send(section, view=APAccessView(user_id),
+                                  allowed_mentions=AllowedMentions.none())
+            continue
         if message and len(message) + len(section) + 2 > 2000:
             await send_chunk(message)
             message = ""
@@ -2726,6 +2742,15 @@ def _format_matchup_advance_line(member_info) -> str | None:
 
 
 AP_FILE = 'ap_users.json'
+# The bot and Flask app must use the same private file on the Pi, owned by
+# the service user; never publish it or the owner ADMIN_TOKEN.
+AP_ACCESS_DB = os.path.abspath(os.path.expanduser(os.getenv(
+    "WURD_AP_ACCESS_DB", "/home/pi/projects/time_madden_old/data/ap_access.sqlite3"
+)))
+AP_ACCESS_CODE_SECONDS = 60 * 60
+AP_ACCESS_ROLE_RECHECK_SECONDS = 30
+AP_ACCESS_ROLE_FRESH_SECONDS = 120
+_ap_access_issue_lock = asyncio.Lock()
 # --- AP auto-reload state ---
 _AP_MTIME = 0
 _AP_CACHE = None
@@ -2809,6 +2834,201 @@ def is_on_ap(user_id: int | str, ap_users=None):
             return u
     return None
 
+# =============================== AP WEBSITE TEMPORARY ACCESS ===============================
+def _ap_access_connect():
+    """Create the private hashed-code database. Only the bot writes to it."""
+    os.makedirs(os.path.dirname(AP_ACCESS_DB), exist_ok=True)
+    try:
+        fd = os.open(AP_ACCESS_DB, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        os.close(fd)
+    os.chmod(AP_ACCESS_DB, 0o600)
+    conn = sqlite3.connect(AP_ACCESS_DB, timeout=5)
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS ap_access_codes ("
+            "user_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, "
+            "expires_at INTEGER NOT NULL, verified_at INTEGER NOT NULL)"
+        )
+        conn.commit()
+        return conn
+    except Exception:
+        conn.close()
+        raise
+
+
+def _ap_access_issue(user_id: int) -> tuple[str, int]:
+    """One random, AP-only bearer code per administrator; store only its hash."""
+    code = "ap_" + secrets.token_urlsafe(32)
+    digest = hashlib.sha256(code.encode("ascii")).hexdigest()
+    now = int(time.time())
+    expires_at = now + AP_ACCESS_CODE_SECONDS
+    with closing(_ap_access_connect()) as conn, conn:
+        conn.execute("DELETE FROM ap_access_codes WHERE expires_at <= ?", (now,))
+        conn.execute(
+            "INSERT INTO ap_access_codes (user_id, token_hash, expires_at, verified_at) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET "
+            "token_hash=excluded.token_hash, expires_at=excluded.expires_at, "
+            "verified_at=excluded.verified_at",
+            (str(user_id), digest, expires_at, now),
+        )
+    return code, expires_at
+
+
+def _ap_access_revoke(user_id: int) -> bool:
+    """Invalidate only this user's code, even if their Admin role was removed."""
+    if not os.path.exists(AP_ACCESS_DB):
+        return False
+    with closing(_ap_access_connect()) as conn, conn:
+        cur = conn.execute("DELETE FROM ap_access_codes WHERE user_id = ?", (str(user_id),))
+        return cur.rowcount > 0
+
+
+def _ap_access_active():
+    if not os.path.exists(AP_ACCESS_DB):
+        return []
+    with closing(_ap_access_connect()) as conn, conn:
+        conn.execute("DELETE FROM ap_access_codes WHERE expires_at <= ?", (int(time.time()),))
+        return conn.execute("SELECT user_id, token_hash FROM ap_access_codes").fetchall()
+
+
+def _ap_access_mark_role(user_id: str, digest: str, allowed: bool):
+    """Only refresh/revoke the specific code checked, never a newly issued one."""
+    with closing(_ap_access_connect()) as conn, conn:
+        if allowed:
+            now = int(time.time())
+            conn.execute(
+                "UPDATE ap_access_codes SET verified_at = ? WHERE user_id = ? "
+                "AND token_hash = ? AND expires_at > ?", (now, user_id, digest, now)
+            )
+        else:
+            conn.execute(
+                "DELETE FROM ap_access_codes WHERE user_id = ? AND token_hash = ?",
+                (user_id, digest),
+            )
+
+
+async def _ap_access_current_admin(user_id: int) -> bool | None:
+    """Fetch the current WURD member from Discord; None means could not verify."""
+    guild = bot.get_guild(GUILD_ID)
+    if guild is None:
+        return None
+    try:
+        member = await guild.fetch_member(int(user_id))
+    except nextcord.NotFound:
+        return False
+    except Exception:
+        return None
+    return not getattr(member, "bot", False) and any(
+        role.name == ADMIN_ROLE_NAME for role in member.roles
+    )
+
+
+async def _ap_access_role_watcher():
+    """Renew a brief server-side role lease; deny codes when checks go stale."""
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        try:
+            for uid, digest in await asyncio.to_thread(_ap_access_active):
+                allowed = await _ap_access_current_admin(int(uid))
+                if allowed is not None:
+                    await asyncio.to_thread(_ap_access_mark_role, uid, digest, allowed)
+        except Exception as exc:
+            logger.warning("AP website access recheck failed (%s)", type(exc).__name__)
+        await asyncio.sleep(AP_ACCESS_ROLE_RECHECK_SECONDS)
+
+
+async def _ap_access_revoke_member(user_id: int):
+    async with _ap_access_issue_lock:
+        try:
+            await asyncio.to_thread(_ap_access_revoke, user_id)
+        except Exception as exc:
+            logger.warning("AP website access revocation failed (%s)", type(exc).__name__)
+
+
+@bot.event
+async def on_member_update(before, after):
+    if (
+        after.guild.id == GUILD_ID
+        and any(role.name == ADMIN_ROLE_NAME for role in before.roles)
+        and not any(role.name == ADMIN_ROLE_NAME for role in after.roles)
+    ):
+        await _ap_access_revoke_member(after.id)
+
+
+@bot.event
+async def on_member_remove(member):
+    if member.guild.id == GUILD_ID:
+        await _ap_access_revoke_member(member.id)
+
+
+class APAccessView(nextcord.ui.View):
+    """DM controls only; link opens an unauthenticated shell with protected APIs."""
+    def __init__(self, user_id: int):
+        super().__init__(timeout=900)
+        self.user_id = int(user_id)
+        self.add_item(nextcord.ui.Button(
+            label="Open AP Admin Page", url="https://wurd-madden.com/admin/ap-users/ui",
+            style=nextcord.ButtonStyle.link, row=0,
+        ))
+
+    def _private_owner(self, interaction):
+        return interaction.guild is None and interaction.user.id == self.user_id
+
+    @nextcord.ui.button(label="Generate My AP Login Code", style=nextcord.ButtonStyle.green, row=1)
+    async def generate_code(self, button, interaction: nextcord.Interaction):
+        if not self._private_owner(interaction):
+            await interaction.response.send_message("⛔ This private menu is not available to you.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        async with _ap_access_issue_lock:
+            allowed = await _ap_access_current_admin(self.user_id)
+            if allowed is not True:
+                if allowed is False:
+                    try:
+                        await asyncio.to_thread(_ap_access_revoke, self.user_id)
+                    except Exception:
+                        pass
+                await interaction.followup.send(
+                    "⛔ Current WURD Admin role could not be verified. No code was issued.",
+                    allowed_mentions=AllowedMentions.none(),
+                )
+                return
+            try:
+                code, expires_at = await asyncio.to_thread(_ap_access_issue, self.user_id)
+            except Exception as exc:
+                logger.error("AP website access issue failed (%s)", type(exc).__name__)
+                await interaction.followup.send("❌ Could not generate an AP login code. Contact the bot maintainer.")
+                return
+        # Never write the plaintext code to logs, the shared file, or a URL.
+        await interaction.followup.send(
+            f"🔐 **Your private AP Login Code**\n`{code}`\n\n"
+            f"Expires <t:{expires_at}:R>. Paste it only on the WURD AP admin page. "
+            "Generating a new code invalidates your old one; this does not affect other admins.",
+            allowed_mentions=AllowedMentions.none(),
+        )
+
+    @nextcord.ui.button(label="Revoke My AP Access Code", style=nextcord.ButtonStyle.red, row=1)
+    async def revoke_code(self, button, interaction: nextcord.Interaction):
+        if not self._private_owner(interaction):
+            await interaction.response.send_message("⛔ This private menu is not available to you.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        async with _ap_access_issue_lock:
+            try:
+                removed = await asyncio.to_thread(_ap_access_revoke, self.user_id)
+            except Exception as exc:
+                logger.error("AP website access revoke failed (%s)", type(exc).__name__)
+                await interaction.followup.send("❌ Could not revoke your code. Contact the bot maintainer.")
+                return
+        await interaction.followup.send(
+            "✅ Your AP access code was revoked." if removed else "You do not have an active AP access code.",
+            allowed_mentions=AllowedMentions.none(),
+        )
+
+
 AP_STATE_FILE = "ap_state.json"
 
 
@@ -2852,26 +3072,54 @@ AP_TRIGGER_FILE = "_ap_trigger.json"
 LAST_TRIGGER_TS = 0
 LAST_POST_TIME = 0
 
+def _ack_ap_trigger(generation):
+    """Clear only the request just posted, not a newer Save All request."""
+    def _inner():
+        with open(AP_TRIGGER_FILE, "r", encoding="utf-8") as f:
+            current = json.load(f)
+        if not current.get("ready") or current.get("generation") != generation:
+            return
+        current["ready"] = False
+        tmp = AP_TRIGGER_FILE + ".tmp.bot"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(current, f, indent=2)
+            os.replace(tmp, AP_TRIGGER_FILE)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+
+    try:
+        import fcntl
+    except ImportError:
+        return _inner()
+    with open(os.path.splitext(AP_FILE)[0] + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            return _inner()
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
 async def ap_trigger_watcher():
     await bot.wait_until_ready()
 
     while not bot.is_closed():
         try:
-            with open("_ap_trigger.json", "r") as f:
+            with open(AP_TRIGGER_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
 
             if data.get("ready"):
                 print("🔥 AP TRIGGER FIRED")
+                if await post_ap_bulletin(bot):
+                    await asyncio.to_thread(_ack_ap_trigger, data.get("generation"))
+                else:
+                    await asyncio.sleep(30)
 
-                await post_ap_bulletin(bot)
-
-                data["ready"] = False
-
-                with open("_ap_trigger.json", "w") as f:
-                    json.dump(data, f, indent=2)
-
+        except FileNotFoundError:
+            pass
         except Exception as e:
-            print(f"AP trigger error: {e}")
+            logger.warning("AP trigger error: %s", type(e).__name__)
 
         await asyncio.sleep(2)
 
@@ -2920,6 +3168,24 @@ def _ap_week_after_advances(start_week, advances=3):
 
 
 def _ensure_ap_fw_begin_weeks():
+    # Flask uses this same ap_users.lock file around its read/modify/write.
+    try:
+        import fcntl
+    except ImportError:
+        return _ensure_ap_fw_begin_weeks_locked()  # Windows development only
+    lock_path = os.path.splitext(AP_FILE)[0] + ".lock"
+    try:
+        with open(lock_path, "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                return _ensure_ap_fw_begin_weeks_locked()
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+    except OSError as exc:
+        logger.warning("Could not lock AP data for tracking migration (%s)", type(exc).__name__)
+
+
+def _ensure_ap_fw_begin_weeks_locked():
     """
     Lock each AP entry to the fourth advance (after the initial three).
 
@@ -3037,21 +3303,24 @@ def render_ap_bulletin():
 async def post_ap_bulletin(bot):
     if not ON_VACATION_FORUM_ID:
         logger.warning("ON_VACATION_FORUM_ID not set; skipping AP bulletin.")
-        return
+        return False
     ch = bot.get_channel(ON_VACATION_FORUM_ID)
     if not ch:
         logger.warning("on-vacation-not-avail channel not found.")
-        return
+        return False
     msg = render_ap_bulletin()
     for chunk in split_message(msg):
         await ch.send(chunk)
+    return True
 
 
 @bot.command(name='ap')
 @commands.has_role(ADMIN_ROLE_NAME)
 async def ap(ctx):
-    await post_ap_bulletin(bot)
-    await ctx.send("AP bulletin posted.")
+    if await post_ap_bulletin(bot):
+        await ctx.send("AP bulletin posted.")
+    else:
+        await ctx.send("Could not post the AP bulletin. Contact the bot maintainer.")
 
 
 def _load_notified():
@@ -7514,6 +7783,7 @@ async def on_ready():
         bot.loop.create_task(no_communication_pre_advance_loop())
         bot.loop.create_task(ap_return_reminder_loop())
         bot.loop.create_task(ap_trigger_watcher())
+        bot.loop.create_task(_ap_access_role_watcher())
         bot.loop.create_task(game_ai_day2_watcher_loop())
         bot.loop.create_task(game_scheduler.reminder_loop(bot))
         bot.loop.create_task(pregame_broadcaster.pregame_loop(bot, lambda: _current_gotw_pairs))

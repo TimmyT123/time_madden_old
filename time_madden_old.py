@@ -1,4 +1,6 @@
-# VERSION: time_madden_old_v22.17.py
+# VERSION: time_madden_old_v22.19.py
+# v22.19: Insert rules after the selected rule, renumber the remainder, and keep published rule posts in order.
+# v22.18: Label the interactive rule deletion and confirmation controls Delete/Archive Rule.
 # v22.17: Private interactive rule manager with browse/edit/archive/add/sync controls and safe concurrent edits.
 # v22.16: Set standard timed league advances to 3 PM Arizona, retaining 24/48-hour cycles and untimed playoffs.
 # v22.15: Restrict technical commands to the configured bot maintainer; separate commissioner announcements.
@@ -4140,7 +4142,7 @@ def _rule_edit_form_fits(rule: dict) -> bool:
 
 def _rule_archive_prompt(rule: dict) -> str:
     return (
-        f"⚠️ **Archive/Delete Rule {rule['number']} — {rule['title']}?**\n\n"
+        f"⚠️ **Delete/Archive Rule {rule['number']} — {rule['title']}?**\n\n"
         "It will disappear from the active rulebook and bot-managed #league-rules, "
         "but its data is retained for recovery."
     )
@@ -4180,9 +4182,9 @@ def _rules_management_commands() -> str:
     """Shared command descriptions for !help, !admin and !rules."""
     return (
         "`!rules manage` — Open the interactive rule manager (select, read, edit or archive).\n"
-        "`!rules add` — Add a new rule using a private form.\n"
+        "`!rules add` — Append a rule. Select a rule in the manager to insert after it.\n"
         "`!rules edit <number or topic>` — Edit a rule, e.g. `!rules edit 6`.\n"
-        "`!rules delete <number or topic>` — Archive a rule after confirmation.\n"
+        "`!rules delete <number or topic>` — Delete/archive a rule after confirmation.\n"
         "`!rules publish` — First-time publish of the bot-managed #league-rules rulebook.\n"
         "`!rules sync` — Resync the bot-managed #league-rules messages."
     )
@@ -4243,14 +4245,52 @@ async def _fetch_rules_message(channel, message_id):
         return None
 
 
+def _rule_message_ids(values) -> set[int]:
+    result = set()
+    for value in values:
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            result.add(value)
+    return result
+
+
+async def _cleanup_replaced_rule_messages(channel, data: dict) -> set[int]:
+    """Delete only explicitly tracked, retired bot-owned posts; keep failures for retry."""
+    protected = _rule_message_ids(
+        [data.get("index_message_id")] +
+        [rule.get("discord_message_id") for rule in _active_rules(data)]
+    )
+    pending = _rule_message_ids(data.get("pending_rule_message_cleanup", [])) - protected
+    remaining = set()
+    for message_id in sorted(pending):
+        try:
+            msg = await channel.fetch_message(message_id)
+            if msg.author.id != bot.user.id:
+                logger.warning("Skipped non-bot message %s during rule cleanup", message_id)
+                continue
+            await msg.delete()
+        except nextcord.NotFound:
+            pass  # Already gone.
+        except Exception as exc:
+            logger.warning("Rule cleanup will retry message %s: %s", message_id, exc)
+            remaining.add(message_id)
+    data["pending_rule_message_cleanup"] = sorted(remaining)
+    _save_rules_data(data, backup=False)
+    return remaining
+
+
 async def _sync_rules_channel(data: dict) -> tuple[bool, str]:
-    """Create/edit the bot-managed rulebook messages without touching legacy user posts."""
+    """Keep bot-managed rule posts in number order, without touching manual posts."""
+    if data.get("_load_error"):
+        return False, "Rules data is unavailable."
     channel = await _get_rules_channel()
     if channel is None:
         return False, "I couldn't find the `#league-rules` channel."
 
     data["rules_channel_id"] = int(channel.id)
-
     index_text = (
         "🏈 **WURD MADDEN LEAGUE RULES**\n\n"
         "These rules exist to keep the league competitive, fair, organized, and drama-free. "
@@ -4272,6 +4312,8 @@ async def _sync_rules_channel(data: dict) -> tuple[bool, str]:
         try:
             index_msg = await channel.send(index_text, allowed_mentions=AllowedMentions.none())
             data["index_message_id"] = int(index_msg.id)
+            # Save its reference immediately so a later post failure cannot duplicate the index.
+            _save_rules_data(data, backup=False)
             try:
                 await index_msg.pin(reason="WURD official rules index")
             except Exception as e:
@@ -4279,40 +4321,63 @@ async def _sync_rules_channel(data: dict) -> tuple[bool, str]:
         except Exception as e:
             return False, f"I found #league-rules but could not post the index: {e}"
 
-    # Remove bot-managed messages for rules that have since been archived.
-    for rule in data.get("rules", []):
-        if rule.get("active", True) or not rule.get("discord_message_id"):
-            continue
-        old_msg = await _fetch_rules_message(channel, rule.get("discord_message_id"))
-        if old_msg and old_msg.author.id == bot.user.id:
-            try:
-                await old_msg.delete()
-            except Exception as e:
-                logger.warning("Could not remove archived rule message %s: %s", rule.get("id"), e)
-        rule["discord_message_id"] = None
-
-    for rule in _active_rules(data):
+    active = _active_rules(data)
+    # Discord snowflakes sort by message creation. Keep the longest existing
+    # prefix in increasing order. A missing or out-of-order post means the
+    # suffix must be published again (Discord cannot move older messages).
+    rebuild_from = len(active)
+    previous_id = 0
+    for i, rule in enumerate(active):
         msg = await _fetch_rules_message(channel, rule.get("discord_message_id"))
-        if msg and msg.author.id == bot.user.id:
-            try:
-                await msg.edit(content=None, embed=_rule_embed(rule), allowed_mentions=AllowedMentions.none())
-            except Exception as e:
-                logger.warning("Could not edit rule message %s: %s", rule.get("id"), e)
-                msg = None
-        else:
-            msg = None
-
-        if msg is None:
-            try:
-                msg = await channel.send(embed=_rule_embed(rule), allowed_mentions=AllowedMentions.none())
-                rule["discord_message_id"] = int(msg.id)
-            except Exception as e:
-                return False, f"Stopped while posting Rule {rule.get('number')}: {e}"
-
+        if not msg or msg.author.id != bot.user.id or int(msg.id) <= previous_id:
+            rebuild_from = i
+            break
+        try:
+            await msg.edit(content=None, embed=_rule_embed(rule), allowed_mentions=AllowedMentions.none())
+        except Exception as exc:
+            logger.warning("Will republish rule suffix after edit failure: %s", exc)
+            rebuild_from = i
+            break
+        previous_id = int(msg.id)
         await asyncio.sleep(0.15)
 
+    suffix = active[rebuild_from:]
+    staged = []
+    try:
+        # Stage a complete ordered suffix before removing any old rule posts.
+        for rule in suffix:
+            msg = await channel.send(embed=_rule_embed(rule), allowed_mentions=AllowedMentions.none())
+            staged.append(msg)
+            await asyncio.sleep(0.15)
+    except Exception as exc:
+        # Old references are untouched; safely retire only the incomplete new posts.
+        pending = _rule_message_ids(data.get("pending_rule_message_cleanup", []))
+        pending.update(int(msg.id) for msg in staged)
+        data["pending_rule_message_cleanup"] = sorted(pending)
+        _save_rules_data(data, backup=False)
+        await _cleanup_replaced_rule_messages(channel, data)
+        return False, f"Could not publish the complete ordered rule list: {exc}. Existing rule posts were retained; use Sync to retry."
+
+    pending = _rule_message_ids(data.get("pending_rule_message_cleanup", []))
+    for rule, msg in zip(suffix, staged):
+        pending.update(_rule_message_ids([rule.get("discord_message_id")]))
+        rule["discord_message_id"] = int(msg.id)
+    for rule in data.get("rules", []):
+        if not rule.get("active", True) and rule.get("discord_message_id"):
+            pending.update(_rule_message_ids([rule["discord_message_id"]]))
+            rule["discord_message_id"] = None
+
+    # Commit the new references and the deletion queue before deleting anything.
+    # A failed delete is retried on the next Sync, including after bot restart.
+    data["pending_rule_message_cleanup"] = sorted(pending)
     _save_rules_data(data, backup=False)
-    return True, f"Synced {len(_active_rules(data))} rules to #{getattr(channel, 'name', 'league-rules')}."
+    remaining = await _cleanup_replaced_rule_messages(channel, data)
+    if remaining:
+        return False, (
+            f"Published {len(active)} rules in order, but {len(remaining)} retired bot post(s) could not be removed. "
+            "Use Sync to retry cleanup."
+        )
+    return True, f"Synced {len(active)} rules to #{getattr(channel, 'name', 'league-rules')}."
 
 
 async def _sync_after_rule_change(data: dict) -> str:
@@ -4329,10 +4394,13 @@ async def _send_rules_chunks(target, text: str) -> None:
 
 
 class RuleAddModal(nextcord.ui.Modal):
-    def __init__(self, user_id: int, *, manager=None):
-        super().__init__(title="Add WURD Rule", timeout=300)
+    def __init__(self, user_id: int, *, manager=None, after_rule=None):
+        title = f"Insert After Rule {after_rule['number']}" if after_rule is not None else "Add WURD Rule"
+        super().__init__(title=title, timeout=300)
         self.user_id = int(user_id)
         self.manager = manager
+        # Record the stable ID, not the number displayed when the form opened.
+        self.after_rule_id = str(after_rule["id"]) if after_rule is not None else None
         self.rule_title = nextcord.ui.TextInput(
             label="Rule title",
             placeholder="Example: Salary Cap Rules",
@@ -4373,8 +4441,18 @@ class RuleAddModal(nextcord.ui.Modal):
             if data.get("_load_error"):
                 await interaction.followup.send("❌ Rules data is unavailable. Nothing was saved.")
                 return
+            active = _active_rules(data)
+            after_rule = None
+            if self.after_rule_id is not None:
+                after_rule = _rule_by_id(data, self.after_rule_id)
+                if after_rule is None:
+                    await interaction.followup.send(
+                        "❌ The rule you wanted to insert after is no longer active. Reopen the manager and select another rule. Nothing was saved."
+                    )
+                    return
+            position = after_rule["number"] if after_rule is not None else len(active)
             rule = {
-                "number": data.get("next_rule_number", len(_active_rules(data)) + 1),
+                "number": position + 1,
                 "id": _rules_slug(title, data),
                 "title": title,
                 "aliases": _parse_rule_aliases(str(self.aliases.value or "")),
@@ -4385,14 +4463,29 @@ class RuleAddModal(nextcord.ui.Modal):
                 "updated_by": int(interaction.user.id),
                 "updated_at": _rules_now_iso(),
             }
+            # Reassign all active numbers explicitly before normalization, so
+            # the new rule never ties an existing number or sorts by title.
+            active.insert(position, rule)
+            for number, active_rule in enumerate(active, start=1):
+                active_rule["number"] = number
             data.setdefault("rules", []).append(rule)
             _normalize_rule_numbers(data)
-            _rules_audit(data, "add", interaction.user.id, rule)
+            details = (
+                f"Inserted after Rule {after_rule['number']} ({after_rule['id']})"
+                if after_rule is not None else None
+            )
+            _rules_audit(data, "add", interaction.user.id, rule, details=details)
             _save_rules_data(data)
             sync_note = await _sync_after_rule_change(data)
 
+        result = (
+            f"✅ Inserted **Rule {rule['number']} — {rule['title']}** after Rule {position}. "
+            "Later active rules have been renumbered."
+            if self.after_rule_id is not None
+            else f"✅ Added **Rule {rule['number']} — {rule['title']}** at the end."
+        )
         await interaction.followup.send(
-            f"✅ Added **Rule {rule['number']} — {rule['title']}**.\n{sync_note}",
+            f"{result}\n{sync_note}",
             allowed_mentions=AllowedMentions.none(),
         )
         if self.manager:
@@ -4515,7 +4608,7 @@ class RuleDeleteConfirmView(nextcord.ui.View):
         self.expected_rule = _rule_snapshot(rule) if rule is not None else None
         self.manager = manager
 
-    @nextcord.ui.button(label="Delete / Archive Rule", style=nextcord.ButtonStyle.red, emoji="🗑️")
+    @nextcord.ui.button(label="Delete/Archive Rule", style=nextcord.ButtonStyle.red, emoji="🗑️")
     async def confirm_delete(self, button: nextcord.ui.Button, interaction: nextcord.Interaction):
         if not await _rules_private_interaction(interaction, self.user_id):
             await interaction.response.send_message("⛔ This control is not available to you.")
@@ -4679,7 +4772,7 @@ class RuleManagerView(nextcord.ui.View):
                 for rule in visible:
                     title = _rule_clip(str(rule.get("title") or "Untitled Rule"), 100)
                     lines.append(f"**{rule['number']}.** {title}")
-                lines += ["", "Choose a rule below to read its full wording and edit or archive it."]
+                lines += ["", "Choose a rule below to read its full wording and edit or delete/archive it."]
             else:
                 lines += ["No active rules. Choose Add New Rule to create one."]
             lines += ["", "**Typed shortcuts**", _rules_management_commands()]
@@ -4761,12 +4854,24 @@ class RuleManagerView(nextcord.ui.View):
                 allowed_mentions=AllowedMentions.none(),
             )
 
+        async def insert_after_selected(interaction):
+            current = _load_rules_data()
+            rule = _rule_by_id(current, rid)
+            if rule is None:
+                await interaction.response.send_message("❌ That rule is no longer active. Refresh the rule manager.")
+                return
+            if _rule_snapshot(rule) != displayed_snapshot:
+                await interaction.response.send_message("⚠️ This rule changed since you viewed it. Review the refreshed rule and click Insert Rule After This again.")
+                await self.refresh_after_change(rule_id=rid)
+                return
+            await interaction.response.send_modal(RuleAddModal(self.user_id, manager=self, after_rule=rule))
+
         if not _rule_edit_form_fits(selected):
             self.content += "\n⚠️ " + _RULE_EDIT_TOO_LONG
         self._button("Edit Rule", edit_selected, row=0, style=nextcord.ButtonStyle.blurple,
                      disabled=not _rule_edit_form_fits(selected))
-        self._button("Archive Rule", archive_selected, row=0, style=nextcord.ButtonStyle.red)
-        self._button("Add New Rule", self._add, row=0, style=nextcord.ButtonStyle.green)
+        self._button("Delete/Archive Rule", archive_selected, row=0, style=nextcord.ButtonStyle.red)
+        self._button("Insert Rule After This", insert_after_selected, row=0, style=nextcord.ButtonStyle.green)
         self._button("Previous Rule", self._previous_rule, row=1, disabled=pos == 0)
         self._button("Next Rule", self._next_rule, row=1, disabled=pos == len(active) - 1)
         self._button("Back to Rules", self._back, row=1)

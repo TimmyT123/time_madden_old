@@ -1,4 +1,5 @@
-# VERSION: time_madden_old_v22.22.py
+# VERSION: time_madden_old_v22.23.py
+# v22.23: Preserve champion identities outside the live member list; private refresh and name correction.
 # v22.22: Private Admin team-ownership audit in DM or WURD server, real duplicate-claim detection and explicit errors.
 # v22.21: Private per-Admin temporary AP website access codes, revocation and live role rechecks. Keep owner ADMIN_TOKEN private.
 # v22.20: Align reminders and AP bulletins with no-FW rules; show 72-hour playoff completion deadlines without automating outcomes; expand rule manager pages.
@@ -47,6 +48,7 @@ import secrets
 import sqlite3
 from contextlib import closing
 import shutil
+import tempfile
 
 # Load configuration BEFORE importing modules that read environment variables at import time.
 load_dotenv()
@@ -1401,7 +1403,9 @@ async def _admin_help_sections(user_id: int) -> list[str]:
             "`!s20 week 4` — Export a single regular-season week without advancing (DM only).\n"
             "`!bot_permissions` — Inspect bot server permissions (server only).\n"
             "`!bot_channel_permissions` — Inspect bot permissions in the current channel (server only).\n"
-            "`!test_gotw` — Run a test of Game of the Week selection (DM or server)."
+            "`!test_gotw` — Run a test of Game of the Week selection (DM or server).\n"
+            "`!champion_sync` — Refresh archived champion names (DM only).\n"
+            "`!champion_name <Discord ID> <name>` — Correct a champion name (DM only)."
         )
 
     return sections
@@ -6814,6 +6818,178 @@ async def sync_discord_members_to_json(bot):
 
     print(f"✅ Synced {len(members)} Discord members to {DISCORD_MEMBERS_FILE}")
 
+# Separate champion-only archive: do not add departed users to the live member file.
+CHAMPION_HISTORY_DIR = os.getenv("CHAMPION_HISTORY_DIR", "/home/pi/projects/madden_flask_app")
+CHAMPION_NAMES_FILE = os.path.join(CHAMPION_HISTORY_DIR, "wurd_champion_names.json")
+_champion_names_lock = asyncio.Lock()
+
+
+def _champion_identity_name(value):
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    if not value or value.isdecimal() or re.fullmatch(r"<@!?\d+>", value):
+        return ""
+    if value.casefold().startswith(("deleted user", "deleted_user", "unknown user")):
+        return ""
+    return value
+
+
+def _champion_history_ids():
+    ids = {}
+    for path in sorted(glob.glob(os.path.join(CHAMPION_HISTORY_DIR, "wurd_champions_m*.json"))):
+        if not re.fullmatch(r"wurd_champions_m\d+\.json", os.path.basename(path)):
+            continue
+        with open(path, encoding="utf-8") as file:
+            rows = json.load(file)
+        if not isinstance(rows, list):
+            raise ValueError(f"Invalid champion history: {path}")
+        for row in rows:
+            uid = str(row.get("id") or row.get("discord_id") or "").strip()
+            if re.fullmatch(r"\d{16,22}", uid):
+                name = next((_champion_identity_name(row.get(k)) for k in
+                             ("historical_name", "name", "alias", "handle")
+                             if _champion_identity_name(row.get(k))), "")
+                if uid not in ids or not ids[uid]:
+                    ids[uid] = name
+    return ids
+
+
+def _read_champion_archive():
+    try:
+        with open(CHAMPION_NAMES_FILE, encoding="utf-8") as file:
+            data = json.load(file)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("Champion archive must be a JSON object")
+    return data
+
+
+def _champion_entry(archive, uid):
+    entry = archive.get(uid, {})
+    if isinstance(entry, str):
+        return {"historical_name": entry}
+    if not isinstance(entry, dict):
+        raise ValueError(f"Malformed archive entry for {uid}")
+    return dict(entry)
+
+
+def _write_champion_archive(data):
+    # Atomic replacement avoids partial JSON on the website.
+    path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                         dir=CHAMPION_HISTORY_DIR,
+                                         prefix=".champion_names_", delete=False) as file:
+            path = file.name
+            json.dump(data, file, ensure_ascii=False, indent=2)
+            file.write("\n")
+            file.flush()
+            os.fsync(file.fileno())
+        # Allow Flask running under its normal service account to read the archive.
+        os.chmod(path, 0o644)
+        os.replace(path, CHAMPION_NAMES_FILE)
+    finally:
+        if path and os.path.exists(path):
+            os.unlink(path)
+
+
+async def refresh_champion_names():
+    async with _champion_names_lock:
+        ids = _champion_history_ids()
+        if not ids:
+            return [], [], 0
+        archive = _read_champion_archive()
+        original = dict(archive)
+        guild = bot.get_guild(GUILD_ID)
+        resolved, unresolved = [], []
+        for uid, record_name in ids.items():
+            entry = _champion_entry(archive, uid)
+            user = guild.get_member(int(uid)) if guild else None
+            if user is None:
+                try:
+                    user = await bot.fetch_user(int(uid))
+                except (nextcord.NotFound, nextcord.Forbidden, nextcord.HTTPException) as exc:
+                    logger.info("Champion lookup %s unavailable (%s)", uid, type(exc).__name__)
+                except Exception as exc:
+                    logger.warning("Champion lookup %s failed (%s)", uid, type(exc).__name__)
+            username = _champion_identity_name(getattr(user, "name", None))
+            display = _champion_identity_name(getattr(user, "display_name", None))
+            if not getattr(user, "bot", False) and username:
+                entry["username"] = username
+                if display:
+                    entry["display_name"] = display
+            if not _champion_identity_name(entry.get("historical_name")):
+                initial_name = record_name or _champion_identity_name(entry.get("username"))
+                if initial_name:
+                    entry["historical_name"] = initial_name
+            known = (_champion_identity_name(entry.get("manual_name"))
+                     or _champion_identity_name(entry.get("historical_name"))
+                     or _champion_identity_name(entry.get("username")))
+            if known:
+                archive[uid] = entry
+                resolved.append((uid, known))
+            else:
+                unresolved.append(uid)
+        if archive != original:
+            if _read_champion_archive() != original:
+                raise RuntimeError("Champion archive changed during refresh; retry")
+            _write_champion_archive(archive)
+        logger.info("Champion archive: %s known, %s unresolved", len(resolved), len(unresolved))
+        return resolved, unresolved, len(ids)
+
+
+async def champion_names_loop():
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        try:
+            await refresh_champion_names()
+        except Exception:
+            logger.exception("Champion name archive refresh failed; previous archive retained")
+        await asyncio.sleep(21600)  # Refresh every six hours.
+
+
+@bot.command(name="champion_sync")
+@_maintainer_only(dm_only=True)
+async def champion_sync_command(ctx):
+    try:
+        known, missing, total = await refresh_champion_names()
+    except Exception:
+        logger.exception("Manual champion sync failed")
+        await ctx.send("Champion sync failed. Check the bot log; existing names were retained.")
+        return
+    lines = [f"Champion identities: {len(known)}/{total} known."]
+    lines.extend(f"{uid}: {name}" for uid, name in known)
+    lines.extend(f"{uid}: not yet recovered" for uid in missing)
+    for chunk in split_message("\n".join(lines)):
+        await ctx.send(chunk, allowed_mentions=AllowedMentions.none())
+
+
+@bot.command(name="champion_name")
+@_maintainer_only(dm_only=True)
+async def champion_name_command(ctx, uid: str, *, name: str):
+    name = _champion_identity_name(name)
+    if not name or len(name) > 100:
+        await ctx.send("Provide a recognizable name, up to 100 characters.")
+        return
+    try:
+        async with _champion_names_lock:
+            if uid not in _champion_history_ids():
+                await ctx.send("This Discord ID is not listed in the WURD championship history.")
+                return
+            archive = _read_champion_archive()
+            entry = _champion_entry(archive, uid)
+            entry["manual_name"] = name
+            archive[uid] = entry
+            _write_champion_archive(archive)
+    except Exception:
+        logger.exception("Champion name correction failed")
+        await ctx.send("Name correction failed; check the bot log.")
+        return
+    await ctx.send(f"Saved champion name: {name}", allowed_mentions=AllowedMentions.none())
+
+
 def detect_stream_platform(url: str) -> str:
     u = (url or "").lower()
 
@@ -7861,6 +8037,7 @@ async def on_ready():
 
     # Start background loops only once
     if not startup_loops_started:
+        bot.loop.create_task(champion_names_loop())
         bot.loop.create_task(pre_advance_reminder_loop())
         bot.loop.create_task(commissioner_advance_reminder_loop())
         bot.loop.create_task(no_communication_pre_advance_loop())
